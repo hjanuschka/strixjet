@@ -1,0 +1,5 @@
+csrc/libstrixjet_engine.so
+server/target/
+gpucore.*
+*.swp
+.DS_Store

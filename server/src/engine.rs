@@ -1,0 +1,1204 @@
+use crate::config::Config;
+use crate::ffi::HipEngineFfi;
+use anyhow::{anyhow, Result};
+use llguidance::api::TopLevelGrammar;
+use llguidance::{Matcher, ParserFactory};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
+use tokenizers::Tokenizer;
+use tokio::sync::mpsc::UnboundedSender;
+use toktrie_hf_tokenizers::ByteTokenizer;
+
+#[derive(Clone, Debug)]
+pub struct GenRequest {
+    pub prompt_ids: Vec<i32>,
+    pub max_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub min_p: f32,
+    pub seed: Option<u64>,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub repetition_penalty: f32,
+    pub logit_bias: Option<HashMap<i32, f32>>,
+    pub stop: Vec<String>,
+    pub response_format: Option<Value>,
+    pub thinking_budget: Option<usize>,
+    pub thinking_enabled: bool,
+    pub thinking_answer_room: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub enum GenEvent {
+    Token {
+        #[allow(dead_code)]
+        token_id: i32,
+        text: String,
+        thinking: bool,
+    },
+    Done {
+        finish_reason: String,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        cached_tokens: usize,
+        reasoning_details: Value,
+        timings: Value,
+    },
+}
+
+struct CacheEntry {
+    key: Vec<i32>,
+    snap_id: i32,
+    bytes: u64,
+    has_logits: bool,
+    last_used: u64,
+}
+
+pub struct EngineState {
+    ffi: HipEngineFfi,
+    logits_buf: Vec<f32>,
+    cache: Vec<CacheEntry>,
+    cache_tick: u64,
+    cache_bytes: u64,
+    cache_max_bytes: u64,
+    cache_max_entries: usize,
+    cache_hits: u64,
+    cache_full_hits: u64,
+    cache_misses: u64,
+    cache_stores: u64,
+    cache_evicted: u64,
+    cache_tokens_saved: u64,
+    cache_prompt_tokens_total: u64,
+    cache_store_ms_total: f64,
+    cache_restore_ms_total: f64,
+    total_requests: u64,
+    total_prompt_tokens: u64,
+    total_completion_tokens: u64,
+}
+
+pub struct StrixJetEngine {
+    pub cfg: Config,
+    pub tok: Tokenizer,
+    pub vocab_size: usize,
+    pub has_mtp: bool,
+    pub ckpt_path: String,
+    pub arch: String,
+    #[allow(dead_code)]
+    pub tok_path: String,
+    parser_factory: Option<ParserFactory>,
+    eos_ids: HashSet<i32>,
+    think_end_id: i32,
+    closure_ids: Vec<i32>,
+    post_think_ids: Vec<i32>,
+    strip_special_strs: Vec<String>,
+    state: Mutex<EngineState>,
+}
+
+fn resolve_open_model_paths(checkpoint: &str, tokenizer_dir: &str) -> Result<(String, Option<String>)> {
+    let ckpt_p = Path::new(checkpoint);
+    let ckpt_target: PathBuf = if ckpt_p.is_dir() {
+        // Priority: SafeTensors directory (config.json) -> .strix -> .gguf
+        if ckpt_p.join("config.json").is_file() {
+            ckpt_p.to_path_buf()
+        } else {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(ckpt_p)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .collect();
+            entries.sort();
+            if let Some(sx) = entries.iter().find(|p| p.extension().and_then(|s| s.to_str()) == Some("strix")) {
+                sx.clone()
+            } else if let Some(gg) = entries.iter().find(|p| {
+                let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                p.extension().and_then(|s| s.to_str()) == Some("gguf")
+                    && !n.starts_with("mmproj")
+                    && !n.starts_with("dflash")
+                    && !n.starts_with("mtp-")
+            }) {
+                gg.clone()
+            } else {
+                // Also check 1-level subdirectories (e.g. Q8_0/, UD-Q4_K_M/ from hf download)
+                let mut found = None;
+                for sub in &entries {
+                    if sub.is_dir() {
+                        if let Ok(rd) = std::fs::read_dir(sub) {
+                            let mut sub_entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+                            sub_entries.sort();
+                            if let Some(gg) = sub_entries.iter().find(|p| {
+                                let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                                p.extension().and_then(|s| s.to_str()) == Some("gguf")
+                                    && !n.starts_with("mmproj")
+                                    && !n.starts_with("dflash")
+                                    && !n.starts_with("mtp-")
+                            }) {
+                                found = Some(gg.clone());
+                                break;
+                            }
+                        }
+                    }
+                }
+                match found {
+                    Some(p) => p,
+                    None => return Err(anyhow!("no .strix, .gguf, or config.json+.safetensors found in {}", checkpoint)),
+                }
+            }
+        }
+    } else {
+        ckpt_p.to_path_buf()
+    };
+
+    let base_dir = if ckpt_target.is_dir() {
+        ckpt_target.as_path()
+    } else {
+        ckpt_target.parent().unwrap_or_else(|| Path::new("."))
+    };
+
+    let tok_p = Path::new(tokenizer_dir);
+    let tok_opt = if !tokenizer_dir.is_empty() && tok_p.is_file() {
+        Some(tok_p.display().to_string())
+    } else if !tokenizer_dir.is_empty() && tok_p.join("tokenizer.json").is_file() {
+        Some(tok_p.join("tokenizer.json").display().to_string())
+    } else if base_dir.join("tokenizer.json").is_file() {
+        Some(base_dir.join("tokenizer.json").display().to_string())
+    } else if base_dir.join("tokenizer/tokenizer.json").is_file() {
+        Some(base_dir.join("tokenizer/tokenizer.json").display().to_string())
+    } else {
+        None // Will fall back to GGUF embedded tokenizer exported by engine!
+    };
+
+    Ok((ckpt_target.display().to_string(), tok_opt))
+}
+
+impl StrixJetEngine {
+    pub fn new(cfg: Config) -> Result<Self> {
+        let (ckpt_path, tok_opt) = resolve_open_model_paths(&cfg.checkpoint, &cfg.tokenizer)?;
+
+        eprintln!("[strixjet] loading checkpoint={} max_ctx={}", ckpt_path, cfg.ctx);
+
+        let ffi = HipEngineFfi::new(
+            cfg.lib_path.as_deref(),
+            &ckpt_path,
+            "",
+            cfg.drafter_path.as_deref().unwrap_or(""),
+            cfg.ctx,
+        )?;
+        let vocab_size = ffi.vocab_size;
+        let has_mtp = ffi.has_mtp;
+        let arch = ffi.arch.clone();
+
+        let tok_path = if let Some(tp) = tok_opt {
+            tp
+        } else if !ffi.auto_tokenizer_path.is_empty() && Path::new(&ffi.auto_tokenizer_path).is_file() {
+            ffi.auto_tokenizer_path.clone()
+        } else {
+            return Err(anyhow!("tokenizer.json not found (and none exported from checkpoint)"));
+        };
+
+        let tok = Tokenizer::from_file(&tok_path)
+            .map_err(|e| anyhow!("failed to load tokenizer {}: {}", tok_path, e))?;
+
+        let parser_factory = if cfg.grammar_enabled {
+            match ByteTokenizer::from_file(&tok_path)
+                .and_then(|bt| bt.into_tok_env(Some(vocab_size)))
+                .and_then(|env| {
+                    let mut pf = ParserFactory::new_simple(&env)?;
+                    pf.quiet();
+                    Ok(pf)
+                }) {
+                Ok(pf) => Some(pf),
+                Err(e) => {
+                    eprintln!("[strixjet] warning: llguidance init failed: {}", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut eos_ids: HashSet<i32> = ffi.eos_ids.iter().copied().collect();
+        for s in ["<|im_end|>", "<|endoftext|>", "<|end_of_text|>", "<|eot_id|>", "<|eot|>", "<|eom|>", "<[end\u{2581}of\u{2581}sentence]>", "</s>"] {
+            if let Some(id) = tok.token_to_id(s) {
+                eos_ids.insert(id as i32);
+            }
+        }
+        if eos_ids.is_empty() {
+            eos_ids.insert(151645);
+            eos_ids.insert(151643);
+        }
+
+        let think_end_id = tok.token_to_id("</think>").map(|id| id as i32).unwrap_or(-1);
+        let closure_text = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
+        let closure_ids: Vec<i32> = tok
+            .encode(closure_text, false)
+            .map(|e| e.get_ids().iter().map(|&x| x as i32).collect())
+            .unwrap_or_default();
+        let post_think_ids: Vec<i32> = tok
+            .encode("\n\n", false)
+            .map(|e| e.get_ids().iter().map(|&x| x as i32).collect())
+            .unwrap_or_default();
+
+        let strip_special_strs = vec![
+            "<|im_end|>".to_string(),
+            "<|endoftext|>".to_string(),
+            "<|im_start|>".to_string(),
+            "<|eot_id|>".to_string(),
+            "<|eom|>".to_string(),
+            "<[end\u{2581}of\u{2581}sentence]>".to_string(),
+            "<think>".to_string(),
+            "</think>".to_string(),
+        ];
+
+        let cache_max_bytes = (cfg.prompt_cache_mb as u64) * 1024 * 1024;
+        let state = EngineState {
+            ffi,
+            logits_buf: vec![0.0f32; vocab_size],
+            cache: Vec::new(),
+            cache_tick: 0,
+            cache_bytes: 0,
+            cache_max_bytes,
+            cache_max_entries: 32,
+            cache_hits: 0,
+            cache_full_hits: 0,
+            cache_misses: 0,
+            cache_stores: 0,
+            cache_evicted: 0,
+            cache_tokens_saved: 0,
+            cache_prompt_tokens_total: 0,
+            cache_store_ms_total: 0.0,
+            cache_restore_ms_total: 0.0,
+            total_requests: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+        };
+
+        eprintln!(
+            "[strixjet] ready: vocab={} mtp={} ctx={} v_draft={} cache={}MB",
+            vocab_size, has_mtp, cfg.ctx, cfg.mtp_v_draft, cfg.prompt_cache_mb
+        );
+
+        Ok(Self {
+            cfg,
+            tok,
+            vocab_size,
+            has_mtp,
+            ckpt_path,
+            arch,
+            tok_path,
+            parser_factory,
+            eos_ids,
+            think_end_id,
+            closure_ids,
+            post_think_ids,
+            strip_special_strs,
+            state: Mutex::new(state),
+        })
+    }
+
+    pub fn tokenize(&self, text: &str, add_special: bool) -> Vec<i32> {
+        self.tok
+            .encode(text, add_special)
+            .map(|e| e.get_ids().iter().map(|&x| x as i32).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn detokenize(&self, ids: &[i32]) -> String {
+        let u: Vec<u32> = ids.iter().filter(|&&x| x >= 0).map(|&x| x as u32).collect();
+        self.tok.decode(&u, false).unwrap_or_default()
+    }
+
+    pub fn cache_report(&self) -> Value {
+        let st = self.state.lock().unwrap();
+        let hit_rate = if st.cache_hits + st.cache_misses > 0 {
+            st.cache_hits as f64 / (st.cache_hits + st.cache_misses) as f64
+        } else {
+            0.0
+        };
+        json!({
+            "enabled": self.cfg.prompt_cache_enabled,
+            "entries": st.cache.len(),
+            "max_entries": st.cache_max_entries,
+            "bytes": st.cache_bytes,
+            "max_bytes": st.cache_max_bytes,
+            "hits": st.cache_hits,
+            "full_hits": st.cache_full_hits,
+            "misses": st.cache_misses,
+            "hit_rate": (hit_rate * 10000.0).round() / 10000.0,
+            "stores": st.cache_stores,
+            "evicted": st.cache_evicted,
+            "tokens_saved": st.cache_tokens_saved,
+            "prompt_tokens_total": st.cache_prompt_tokens_total,
+            "store_ms_total": (st.cache_store_ms_total * 10.0).round() / 10.0,
+            "restore_ms_total": (st.cache_restore_ms_total * 10.0).round() / 10.0,
+        })
+    }
+
+    pub fn metrics_prometheus(&self) -> String {
+        let st = self.state.lock().unwrap();
+        format!(
+            "# HELP strixjet_requests_total Total inference requests\n\
+             # TYPE strixjet_requests_total counter\n\
+             strixjet_requests_total {}\n\
+             # HELP strixjet_prompt_tokens_total Total prompt tokens processed\n\
+             # TYPE strixjet_prompt_tokens_total counter\n\
+             strixjet_prompt_tokens_total {}\n\
+             # HELP strixjet_completion_tokens_total Total completion tokens generated\n\
+             # TYPE strixjet_completion_tokens_total counter\n\
+             strixjet_completion_tokens_total {}\n\
+             # HELP strixjet_prompt_cache_hits_total Prompt cache prefix hits\n\
+             # TYPE strixjet_prompt_cache_hits_total counter\n\
+             strixjet_prompt_cache_hits_total {}\n\
+             # HELP strixjet_prompt_cache_bytes Current prompt cache bytes\n\
+             # TYPE strixjet_prompt_cache_bytes gauge\n\
+             strixjet_prompt_cache_bytes {}\n",
+            st.total_requests,
+            st.total_prompt_tokens,
+            st.total_completion_tokens,
+            st.cache_hits,
+            st.cache_bytes
+        )
+    }
+
+    fn build_matcher(&self, rf: Option<&Value>) -> Option<Matcher> {
+        let rf = rf?;
+        let pf = self.parser_factory.as_ref()?;
+        let ty = rf.get("type").and_then(|v| v.as_str())?;
+        let schema = match ty {
+            "json_object" => json!({"type": "object"}),
+            "json_schema" => {
+                let js = rf.get("json_schema")?;
+                js.get("schema").cloned().unwrap_or_else(|| js.clone())
+            }
+            _ => return None,
+        };
+        let grammar = TopLevelGrammar::from_json_schema(schema);
+        Some(Matcher::new(pf.create_parser(grammar)))
+    }
+
+    fn clean_special(&self, s: &str) -> String {
+        let mut out = s.to_string();
+        for sp in &self.strip_special_strs {
+            if out.contains(sp.as_str()) {
+                out = out.replace(sp.as_str(), "");
+            }
+        }
+        out
+    }
+
+    fn pl_lookup(&self, history: &[i32], k_max: usize) -> Vec<i32> {
+        let base_ng = self.cfg.pld_ngram;
+        if base_ng < 2 || k_max == 0 {
+            return Vec::new();
+        }
+        // When MTP neural drafter is active, require >=5-gram matches so common 3-grams
+        // never steal rounds from the much higher-accuracy MTP drafter!
+        let ng = if self.has_mtp && self.cfg.mtp_enabled {
+            base_ng.max(5)
+        } else {
+            base_ng
+        };
+        if history.len() <= ng {
+            return Vec::new();
+        }
+        let n = history.len();
+        let needle = &history[n - ng..];
+        let limit = n - ng;
+        // Search backwards from most recent match (bounded to last 8192 tokens for O(1) latency)
+        let start_lo = limit.saturating_sub(8192);
+        for i in (start_lo..limit).rev() {
+            if &history[i..i + ng] == needle {
+                let avail = (n - ng).saturating_sub(i);
+                let take = k_max.min(avail);
+                if take >= 1 {
+                    return history[i + ng..i + ng + take].to_vec();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn generate(&self, req: &GenRequest, tx: &UnboundedSender<GenEvent>) {
+        let mut st_guard = self.state.lock().unwrap();
+        let st = &mut *st_guard;
+        let t_start = Instant::now();
+        let prompt_n = req.prompt_ids.len();
+        st.total_requests += 1;
+        st.total_prompt_tokens += prompt_n as u64;
+
+        let mut matcher = self.build_matcher(req.response_format.as_ref());
+        let base_need_logits = req.temperature > 0.0
+            || req.presence_penalty != 0.0
+            || req.frequency_penalty != 0.0
+            || (req.repetition_penalty - 1.0).abs() > 1e-6
+            || req.logit_bias.as_ref().map(|m| !m.is_empty()).unwrap_or(false);
+
+        let mut in_thinking = req.thinking_enabled;
+        let need_l_init = base_need_logits || (matcher.is_some() && !in_thinking);
+
+        // Prefill with LRU prefix prompt cache
+        let (arg_id, cached_tokens) = self.prefill_with_cache(st, &req.prompt_ids, need_l_init);
+        let t_prefill = Instant::now();
+
+        let max_tokens = req.max_tokens.min(self.cfg.max_tokens_cap).max(1);
+        let think_limit_room = req
+            .thinking_answer_room
+            .unwrap_or_else(|| 1024usize.max(max_tokens * 15 / 100));
+        let (think_limit, think_limit_reason) = if let Some(b) = req.thinking_budget {
+            (b, "thinking_budget")
+        } else {
+            (max_tokens.saturating_sub(think_limit_room), "answer_room")
+        };
+
+        let mut rng = match req.seed {
+            Some(s) => StdRng::seed_from_u64(s),
+            None => StdRng::from_entropy(),
+        };
+
+        let prompt_set: HashSet<i32> = if (req.repetition_penalty - 1.0).abs() > 1e-6 {
+            req.prompt_ids.iter().copied().collect()
+        } else {
+            HashSet::new()
+        };
+        let mut gen_counts: HashMap<i32, usize> = HashMap::new();
+
+        let mut completion_tokens: usize = 0;
+        let mut reasoning_tokens: usize = 0;
+        let mut gen_think_count: usize = 0;
+        let mut closed_at: Option<usize> = None;
+        let mut closed_by: Option<&'static str> = None;
+        let mut finish_reason = "length".to_string();
+
+        // Speculative decoding state
+        let mut spec_head_rounds: usize = 0;
+        let mut spec_head_drafted: usize = 0;
+        let mut spec_head_accepted: usize = 0;
+        let mut spec_pld_rounds: usize = 0;
+        let mut spec_pld_drafted: usize = 0;
+        let mut spec_pld_accepted: usize = 0;
+        let mut cur_mtp_k = self.cfg.mtp_k;
+        let mut cur_v_draft = self.cfg.mtp_v_draft.min(self.vocab_size);
+        let mut v_draft_misses: usize = 0;
+        let mut ema_acc: f32 = 0.68;
+        let mut ema_rounds: usize = 0;
+        let mut drafts_buf = [0i32; 10];
+        let mut ver_in = [0i32; 10];
+        let mut ver_out = [0i32; 10];
+
+        let mut all_toks: Vec<i32> = Vec::with_capacity(prompt_n + max_tokens);
+        all_toks.extend_from_slice(&req.prompt_ids);
+
+        // O(1) incremental UTF-8-safe rolling window decoders
+        struct IncrDec {
+            think_win_ids: Vec<u32>,
+            think_win_str: String,
+            ans_win_ids: Vec<u32>,
+            ans_win_str: String,
+            ans_str_emitted: String,
+            strip_leading_nl: bool,
+        }
+        impl IncrDec {
+            fn push(&mut self, eng: &StrixJetEngine, tid: i32, is_think: bool, track_stop: bool) -> String {
+                if tid < 0 {
+                    return String::new();
+                }
+                if is_think {
+                    self.think_win_ids.push(tid as u32);
+                    let raw = eng.tok.decode(&self.think_win_ids, false).unwrap_or_default();
+                    let full = eng.clean_special(&raw);
+                    let delta = full.get(self.think_win_str.len()..).unwrap_or("").to_string();
+                    self.think_win_str = full;
+                    if self.think_win_ids.len() >= 24 && !self.think_win_str.ends_with('\u{FFFD}') {
+                        let keep = self.think_win_ids[self.think_win_ids.len() - 4..].to_vec();
+                        self.think_win_ids = keep;
+                        let r2 = eng.tok.decode(&self.think_win_ids, false).unwrap_or_default();
+                        self.think_win_str = eng.clean_special(&r2);
+                    }
+                    delta
+                } else {
+                    self.ans_win_ids.push(tid as u32);
+                    let raw = eng.tok.decode(&self.ans_win_ids, false).unwrap_or_default();
+                    let full = eng.clean_special(&raw);
+                    let mut delta = full.get(self.ans_win_str.len()..).unwrap_or("").to_string();
+                    self.ans_win_str = full;
+                    if self.ans_win_ids.len() >= 24 && !self.ans_win_str.ends_with('\u{FFFD}') {
+                        let keep = self.ans_win_ids[self.ans_win_ids.len() - 4..].to_vec();
+                        self.ans_win_ids = keep;
+                        let r2 = eng.tok.decode(&self.ans_win_ids, false).unwrap_or_default();
+                        self.ans_win_str = eng.clean_special(&r2);
+                    }
+                    if self.strip_leading_nl {
+                        let trimmed = delta.trim_start_matches('\n').to_string();
+                        if !trimmed.is_empty() {
+                            self.strip_leading_nl = false;
+                        }
+                        delta = trimmed;
+                    }
+                    if track_stop && !delta.is_empty() {
+                        self.ans_str_emitted.push_str(&delta);
+                    }
+                    delta
+                }
+            }
+        }
+        let mut dec = IncrDec {
+            think_win_ids: Vec::with_capacity(32),
+            think_win_str: String::new(),
+            ans_win_ids: Vec::with_capacity(32),
+            ans_win_str: String::new(),
+            ans_str_emitted: String::new(),
+            strip_leading_nl: false,
+        };
+        let track_stop = !req.stop.is_empty();
+
+        let first_tok = Self::select_token(
+            arg_id,
+            need_l_init,
+            &mut st.logits_buf,
+            req,
+            if in_thinking { None } else { matcher.as_mut() },
+            &prompt_set,
+            &gen_counts,
+            &mut rng,
+        );
+
+        let mut pending: Vec<i32> = Vec::with_capacity(10);
+        pending.push(first_tok);
+        let mut pend_idx: usize = 0;
+
+        while completion_tokens < max_tokens && pend_idx < pending.len() {
+            let tok_id = pending[pend_idx];
+            pend_idx += 1;
+            all_toks.push(tok_id);
+
+            if self.eos_ids.contains(&tok_id) {
+                completion_tokens += 1;
+                finish_reason = "stop".to_string();
+                break;
+            }
+
+            if in_thinking && tok_id == self.think_end_id {
+                reasoning_tokens += 1;
+                completion_tokens += 1;
+                in_thinking = false;
+                dec.strip_leading_nl = true;
+                if completion_tokens >= max_tokens {
+                    finish_reason = "length".to_string();
+                    break;
+                }
+                if pend_idx >= pending.len() {
+                    let need_l = base_need_logits || matcher.is_some();
+                    let a = st.ffi.forward(
+                        &[tok_id],
+                        if need_l { Some(&mut st.logits_buf) } else { None },
+                        true,
+                    );
+                    let nxt = Self::select_token(
+                        a,
+                        need_l,
+                        &mut st.logits_buf,
+                        req,
+                        matcher.as_mut(),
+                        &prompt_set,
+                        &gen_counts,
+                        &mut rng,
+                    );
+                    pending.clear();
+                    pend_idx = 0;
+                    pending.push(nxt);
+                }
+                continue;
+            }
+
+            if base_need_logits {
+                *gen_counts.entry(tok_id).or_insert(0) += 1;
+            }
+            completion_tokens += 1;
+            if in_thinking {
+                reasoning_tokens += 1;
+                gen_think_count += 1;
+            } else if let Some(m) = matcher.as_mut() {
+                let _ = m.consume_token(tok_id as u32);
+            }
+
+            let delta = dec.push(self, tok_id, in_thinking, track_stop);
+            if !delta.is_empty() {
+                if !in_thinking && track_stop {
+                    let mut hit_stop = false;
+                    for stop_s in &req.stop {
+                        if let Some(pos) = dec.ans_str_emitted.find(stop_s.as_str()) {
+                            let prev_len = dec.ans_str_emitted.len() - delta.len();
+                            if pos > prev_len {
+                                let keep = pos - prev_len;
+                                let piece = delta[..keep.min(delta.len())].to_string();
+                                if !piece.is_empty() {
+                                    let _ = tx.send(GenEvent::Token {
+                                        token_id: tok_id,
+                                        text: piece,
+                                        thinking: false,
+                                    });
+                                }
+                            }
+                            finish_reason = "stop".to_string();
+                            hit_stop = true;
+                            break;
+                        }
+                    }
+                    if hit_stop {
+                        break;
+                    }
+                }
+                let _ = tx.send(GenEvent::Token {
+                    token_id: tok_id,
+                    text: delta,
+                    thinking: in_thinking,
+                });
+            }
+
+            if !in_thinking {
+                if let Some(m) = matcher.as_ref() {
+                    if m.is_stopped() {
+                        if completion_tokens < max_tokens {
+                            completion_tokens += 1;
+                        }
+                        finish_reason = "stop".to_string();
+                        break;
+                    }
+                }
+            }
+
+            if completion_tokens >= max_tokens {
+                finish_reason = "length".to_string();
+                break;
+            }
+
+            // Thinking budget / answer-room forced closure
+            if in_thinking && gen_think_count >= think_limit {
+                closed_at = Some(gen_think_count);
+                closed_by = Some(think_limit_reason);
+                pending.clear();
+                pend_idx = 0;
+
+                for &cid in &self.closure_ids {
+                    if completion_tokens >= max_tokens {
+                        break;
+                    }
+                    completion_tokens += 1;
+                    reasoning_tokens += 1;
+                    let cdelta = dec.push(self, cid, true, false);
+                    if !cdelta.is_empty() {
+                        let _ = tx.send(GenEvent::Token {
+                            token_id: cid,
+                            text: cdelta,
+                            thinking: true,
+                        });
+                    }
+                }
+                if completion_tokens >= max_tokens {
+                    finish_reason = "length".to_string();
+                    break;
+                }
+                completion_tokens += 1;
+                reasoning_tokens += 1;
+                in_thinking = false;
+                if completion_tokens >= max_tokens {
+                    finish_reason = "length".to_string();
+                    break;
+                }
+
+                let mut feed = Vec::with_capacity(2 + self.closure_ids.len() + self.post_think_ids.len());
+                feed.push(tok_id);
+                feed.extend_from_slice(&self.closure_ids);
+                feed.push(self.think_end_id);
+                feed.extend_from_slice(&self.post_think_ids);
+                all_toks.extend_from_slice(&self.closure_ids);
+                all_toks.push(self.think_end_id);
+                all_toks.extend_from_slice(&self.post_think_ids);
+
+                let need_l = base_need_logits || matcher.is_some();
+                let a = st.ffi.forward(
+                    &feed,
+                    if need_l { Some(&mut st.logits_buf) } else { None },
+                    true,
+                );
+                let nxt = Self::select_token(
+                    a,
+                    need_l,
+                    &mut st.logits_buf,
+                    req,
+                    matcher.as_mut(),
+                    &prompt_set,
+                    &gen_counts,
+                    &mut rng,
+                );
+                pending.push(nxt);
+                continue;
+            }
+
+            if pend_idx < pending.len() {
+                continue;
+            }
+
+            // Advance engine from tok_id: speculative decoding when greedy & unconstrained!
+            let need_l = base_need_logits || (matcher.is_some() && !in_thinking);
+            let can_spec = !need_l && ((self.has_mtp && self.cfg.mtp_enabled) || self.cfg.pld_ngram > 0);
+
+            if can_spec {
+                let rem_budget = max_tokens - completion_tokens;
+                let max_k = if self.has_mtp && self.cfg.mtp_enabled {
+                    self.cfg.mtp_max_k
+                } else {
+                    self.cfg.pld_chain
+                };
+                let mut k_cap = max_k.min(rem_budget.saturating_sub(1));
+                if in_thinking {
+                    k_cap = k_cap.min(think_limit.saturating_sub(gen_think_count + 1));
+                }
+                if all_toks.len() + k_cap + 1 >= self.cfg.ctx {
+                    k_cap = 0;
+                }
+
+                if k_cap >= 1 {
+                    let k_pld = self.cfg.pld_chain.min(k_cap);
+                    let mut drafts = if k_pld >= 1 {
+                        self.pl_lookup(&all_toks, k_pld)
+                    } else {
+                        Vec::new()
+                    };
+                    let used_pld = !drafts.is_empty();
+
+                    if !used_pld && self.has_mtp && self.cfg.mtp_enabled {
+                        let eff_margin = if self.cfg.mtp_min_margin > 0.0 {
+                            if ema_rounds >= 3 {
+                                let t_acc = ((ema_acc - 0.58) / 0.18).clamp(0.0, 1.0);
+                                1.65 - t_acc * 0.75
+                            } else {
+                                self.cfg.mtp_min_margin
+                            }
+                        } else {
+                            0.0
+                        };
+                        let nd = if eff_margin > 0.0 {
+                            let k_lo = self.cfg.mtp_min_k.min(k_cap);
+                            st.ffi.mtp_draft_adaptive_v(
+                                tok_id,
+                                k_lo,
+                                k_cap,
+                                eff_margin,
+                                cur_v_draft,
+                                &mut drafts_buf,
+                            )
+                        } else {
+                            let k_use = cur_mtp_k.min(k_cap);
+                            st.ffi.mtp_draft(tok_id, k_use, &mut drafts_buf)
+                        };
+                        drafts.extend_from_slice(&drafts_buf[..nd]);
+                    }
+
+                    if !drafts.is_empty() && in_thinking && matcher.is_some() {
+                        if let Some(pos) = drafts.iter().position(|&d| d == self.think_end_id) {
+                            drafts.truncate(pos);
+                        }
+                    }
+                    if !drafts.is_empty() {
+                        if let Some(pos) = drafts.iter().position(|d| self.eos_ids.contains(d)) {
+                            drafts.truncate(pos);
+                        }
+                    }
+
+                    if !drafts.is_empty() {
+                        let nd = drafts.len().min(8);
+                        ver_in[0] = tok_id;
+                        ver_in[1..1 + nd].copy_from_slice(&drafts[..nd]);
+                        let n_keep = st.ffi.verify_greedy(&ver_in[..1 + nd], &mut ver_out);
+                        let n_acc = n_keep.saturating_sub(1);
+                        if used_pld {
+                            spec_pld_rounds += 1;
+                            spec_pld_drafted += nd;
+                            spec_pld_accepted += n_acc;
+                        } else {
+                            spec_head_rounds += 1;
+                            spec_head_drafted += nd;
+                            spec_head_accepted += n_acc;
+                            ema_acc = 0.80 * ema_acc + 0.20 * (n_acc as f32 / nd.max(1) as f32);
+                            ema_rounds += 1;
+                            if n_acc == nd && nd == cur_mtp_k {
+                                cur_mtp_k = (cur_mtp_k + 1).min(self.cfg.mtp_max_k);
+                            } else if n_acc == 0 || (cur_mtp_k >= 3 && n_acc + 2 <= cur_mtp_k) {
+                                cur_mtp_k = cur_mtp_k.saturating_sub(1).max(self.cfg.mtp_min_k);
+                            }
+                        }
+
+                        pending.clear();
+                        pend_idx = 0;
+                        for &vt in &ver_out[..n_keep] {
+                            pending.push(vt);
+                            if cur_v_draft < self.vocab_size && vt >= cur_v_draft as i32 && vt < 151643 {
+                                v_draft_misses += 1;
+                                if v_draft_misses >= 2 {
+                                    v_draft_misses = 0;
+                                    if cur_v_draft < 65536 && vt < 65536 {
+                                        cur_v_draft = 65536;
+                                    } else if cur_v_draft < 98304 && vt < 98304 {
+                                        cur_v_draft = 98304;
+                                    } else {
+                                        cur_v_draft = self.vocab_size;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // Regular serial T=1 step
+            let a = st.ffi.forward(
+                &[tok_id],
+                if need_l { Some(&mut st.logits_buf) } else { None },
+                true,
+            );
+            let nxt = Self::select_token(
+                a,
+                need_l,
+                &mut st.logits_buf,
+                req,
+                if in_thinking { None } else { matcher.as_mut() },
+                &prompt_set,
+                &gen_counts,
+                &mut rng,
+            );
+            pending.clear();
+            pend_idx = 0;
+            pending.push(nxt);
+        }
+
+        let t_end = Instant::now();
+        st.total_completion_tokens += completion_tokens as u64;
+
+        let prompt_s = (t_prefill - t_start).as_secs_f64().max(1e-6);
+        let pred_s = (t_end - t_prefill).as_secs_f64().max(1e-6);
+        let prompt_ms = (prompt_s * 10000.0).round() / 10.0;
+        let pred_ms = (pred_s * 10000.0).round() / 10.0;
+        let prompt_tps = if prompt_n > 0 {
+            ((prompt_n as f64 / prompt_s) * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
+        let pred_tps = ((completion_tokens as f64 / pred_s) * 1000.0).round() / 1000.0;
+
+        let mut details = json!({ "reasoning_tokens": reasoning_tokens });
+        if let (Some(ca), Some(cb)) = (closed_at, closed_by) {
+            details["reasoning_closed_at"] = json!(ca);
+            details["reasoning_closed_by"] = json!(cb);
+        }
+
+        let total_rounds = spec_head_rounds + spec_pld_rounds;
+        let mut timings = json!({
+            "prompt_n": prompt_n,
+            "prompt_ms": prompt_ms,
+            "prompt_per_token_ms": if prompt_n > 0 { (prompt_ms / prompt_n as f64 * 1000.0).round() / 1000.0 } else { 0.0 },
+            "prompt_per_second": prompt_tps,
+            "predicted_n": completion_tokens,
+            "predicted_ms": pred_ms,
+            "predicted_per_token_ms": if completion_tokens > 0 { (pred_ms / completion_tokens as f64 * 1000.0).round() / 1000.0 } else { 0.0 },
+            "predicted_per_second": pred_tps,
+            "cache_n": cached_tokens,
+        });
+        if total_rounds > 0 {
+            timings["speculative"] = json!({
+                "drafter": if self.has_mtp && self.cfg.mtp_enabled { "mtp" } else { "lookup" },
+                "rounds": total_rounds,
+                "head": {
+                    "rounds": spec_head_rounds,
+                    "drafted": spec_head_drafted,
+                    "accepted": spec_head_accepted,
+                },
+                "lookup": {
+                    "rounds": spec_pld_rounds,
+                    "drafted": spec_pld_drafted,
+                    "accepted": spec_pld_accepted,
+                },
+            });
+        }
+
+        let _ = tx.send(GenEvent::Done {
+            finish_reason,
+            prompt_tokens: prompt_n,
+            completion_tokens,
+            cached_tokens,
+            reasoning_details: details,
+            timings,
+        });
+    }
+
+    fn cache_store(&self, st: &mut EngineState, key: &[i32], include_logits: bool) {
+        if !self.cfg.prompt_cache_enabled || key.len() < 4 {
+            return;
+        }
+        // OOM guard for 512k context: ~65MB DeltaNet/PLE state + 22,528 B/tok KV cache
+        let est_bytes = 65u64 * 1024 * 1024 + (key.len() as u64) * 22528;
+        if est_bytes > st.cache_max_bytes {
+            return;
+        }
+
+        if let Some(pos) = st.cache.iter().position(|e| e.key.as_slice() == key) {
+            if st.cache[pos].has_logits || !include_logits {
+                st.cache_tick += 1;
+                st.cache[pos].last_used = st.cache_tick;
+                return;
+            }
+            let old = st.cache.remove(pos);
+            st.ffi.snapshot_free(old.snap_id);
+            st.cache_bytes = st.cache_bytes.saturating_sub(old.bytes);
+        }
+
+        let t0 = Instant::now();
+        let snap_id = st.ffi.snapshot_save(include_logits);
+        if snap_id < 0 {
+            return;
+        }
+        let nbytes = st.ffi.snapshot_bytes(snap_id);
+        st.cache_store_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
+
+        if nbytes > st.cache_max_bytes {
+            st.ffi.snapshot_free(snap_id);
+            return;
+        }
+
+        while !st.cache.is_empty()
+            && (st.cache_bytes + nbytes > st.cache_max_bytes || st.cache.len() >= st.cache_max_entries)
+        {
+            if let Some((lru_idx, _)) = st.cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+                let ev = st.cache.remove(lru_idx);
+                st.ffi.snapshot_free(ev.snap_id);
+                st.cache_bytes = st.cache_bytes.saturating_sub(ev.bytes);
+                st.cache_evicted += 1;
+            } else {
+                break;
+            }
+        }
+
+        st.cache_tick += 1;
+        let tick = st.cache_tick;
+        st.cache.push(CacheEntry {
+            key: key.to_vec(),
+            snap_id,
+            bytes: nbytes,
+            has_logits: include_logits,
+            last_used: tick,
+        });
+        st.cache_bytes += nbytes;
+        st.cache_stores += 1;
+    }
+
+    fn prefill_with_cache(&self, st: &mut EngineState, prompt_ids: &[i32], need_logits: bool) -> (i32, usize) {
+        st.cache_prompt_tokens_total += prompt_ids.len() as u64;
+        if !self.cfg.prompt_cache_enabled || prompt_ids.len() < 4 || st.cache.is_empty() {
+            st.ffi.reset();
+            st.cache_misses += 1;
+            let arg = st.ffi.forward(
+                prompt_ids,
+                if need_logits { Some(&mut st.logits_buf) } else { None },
+                true,
+            );
+            self.cache_store(st, prompt_ids, need_logits);
+            return (arg, 0);
+        }
+
+        // Exact hit?
+        if let Some(pos) = st.cache.iter().position(|e| e.key.as_slice() == prompt_ids) {
+            if !need_logits || st.cache[pos].has_logits {
+                st.cache_tick += 1;
+                st.cache[pos].last_used = st.cache_tick;
+                let snap_id = st.cache[pos].snap_id;
+                let t0 = Instant::now();
+                let arg = st.ffi.snapshot_restore(
+                    snap_id,
+                    if need_logits { Some(&mut st.logits_buf) } else { None },
+                );
+                st.cache_restore_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
+                st.cache_hits += 1;
+                st.cache_full_hits += 1;
+                st.cache_tokens_saved += prompt_ids.len() as u64;
+                return (arg, prompt_ids.len());
+            }
+        }
+
+        // Longest strict prefix match
+        let mut best_idx: Option<usize> = None;
+        let mut best_len: usize = 0;
+        for (i, e) in st.cache.iter().enumerate() {
+            let klen = e.key.len();
+            if klen < prompt_ids.len() && klen > best_len && prompt_ids[..klen] == e.key[..] {
+                best_len = klen;
+                best_idx = Some(i);
+            }
+        }
+
+        if let Some(idx) = best_idx {
+            st.cache_tick += 1;
+            st.cache[idx].last_used = st.cache_tick;
+            let snap_id = st.cache[idx].snap_id;
+            let t0 = Instant::now();
+            st.ffi.snapshot_restore(snap_id, None);
+            st.cache_restore_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
+            let suffix = &prompt_ids[best_len..];
+            let arg = st.ffi.forward(
+                suffix,
+                if need_logits { Some(&mut st.logits_buf) } else { None },
+                true,
+            );
+            st.cache_hits += 1;
+            st.cache_tokens_saved += best_len as u64;
+            self.cache_store(st, prompt_ids, need_logits);
+            return (arg, best_len);
+        }
+
+        st.ffi.reset();
+        st.cache_misses += 1;
+        let arg = st.ffi.forward(
+            prompt_ids,
+            if need_logits { Some(&mut st.logits_buf) } else { None },
+            true,
+        );
+        self.cache_store(st, prompt_ids, need_logits);
+        (arg, 0)
+    }
+
+    fn select_token(
+        arg_id: i32,
+        need_logits: bool,
+        logits: &mut [f32],
+        req: &GenRequest,
+        matcher: Option<&mut Matcher>,
+        prompt_set: &HashSet<i32>,
+        gen_counts: &HashMap<i32, usize>,
+        rng: &mut StdRng,
+    ) -> i32 {
+        if !need_logits && matcher.is_none() {
+            return arg_id;
+        }
+
+        let vlen = logits.len();
+        if let Some(m) = matcher {
+            if let Ok(mask) = m.compute_mask() {
+                for (i, val) in logits.iter_mut().enumerate() {
+                    if !mask.is_allowed(i as u32) {
+                        *val = f32::NEG_INFINITY;
+                    }
+                }
+            }
+        }
+
+        if let Some(bias) = req.logit_bias.as_ref() {
+            for (&tid, &b) in bias {
+                if tid >= 0 && (tid as usize) < vlen {
+                    logits[tid as usize] += b;
+                }
+            }
+        }
+
+        if (req.repetition_penalty - 1.0).abs() > 1e-6 {
+            let rp = req.repetition_penalty;
+            for &tid in prompt_set {
+                if tid >= 0 && (tid as usize) < vlen {
+                    let v = &mut logits[tid as usize];
+                    if *v > 0.0 { *v /= rp; } else { *v *= rp; }
+                }
+            }
+            for &tid in gen_counts.keys() {
+                if !prompt_set.contains(&tid) && tid >= 0 && (tid as usize) < vlen {
+                    let v = &mut logits[tid as usize];
+                    if *v > 0.0 { *v /= rp; } else { *v *= rp; }
+                }
+            }
+        }
+
+        if req.presence_penalty != 0.0 || req.frequency_penalty != 0.0 {
+            for (&tid, &cnt) in gen_counts {
+                if tid >= 0 && (tid as usize) < vlen {
+                    logits[tid as usize] -= req.presence_penalty + req.frequency_penalty * (cnt as f32);
+                }
+            }
+        }
+
+        if req.temperature <= 0.0 {
+            let mut best_i = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for (i, &v) in logits.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            return best_i as i32;
+        }
+
+        let inv_t = 1.0 / req.temperature;
+        let k = if req.top_k > 0 && req.top_k < vlen { req.top_k } else { 64.min(vlen) };
+        let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
+        let mut min_top = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            if top.len() < k {
+                top.push((i, v));
+                if top.len() == k {
+                    top.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    min_top = top.last().unwrap().1;
+                }
+            } else if v > min_top {
+                top[k - 1] = (i, v);
+                top.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                min_top = top.last().unwrap().1;
+            }
+        }
+        if top.is_empty() {
+            return arg_id;
+        }
+        top.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let max_v = top[0].1;
+        let mut probs: Vec<(usize, f32)> = top
+            .into_iter()
+            .map(|(i, v)| (i, ((v - max_v) * inv_t).exp()))
+            .collect();
+        let sum_p: f32 = probs.iter().map(|(_, p)| *p).sum();
+        if sum_p <= 0.0 || !sum_p.is_finite() {
+            return probs[0].0 as i32;
+        }
+        for (_, p) in &mut probs {
+            *p /= sum_p;
+        }
+        if req.min_p > 0.0 {
+            let thresh = probs[0].1 * req.min_p;
+            probs.retain(|(_, p)| *p >= thresh);
+        }
+        if req.top_p < 1.0 && probs.len() > 1 {
+            let mut cum = 0.0f32;
+            let mut cut = probs.len();
+            for (idx, (_, p)) in probs.iter().enumerate() {
+                cum += *p;
+                if cum >= req.top_p {
+                    cut = idx + 1;
+                    break;
+                }
+            }
+            probs.truncate(cut.max(1));
+        }
+        let renorm: f32 = probs.iter().map(|(_, p)| *p).sum();
+        let r: f32 = rng.gen::<f32>() * renorm;
+        let mut acc = 0.0f32;
+        for &(i, p) in &probs {
+            acc += p;
+            if r <= acc {
+                return i as i32;
+            }
+        }
+        probs.last().map(|&(i, _)| i as i32).unwrap_or(arg_id)
+    }
+}

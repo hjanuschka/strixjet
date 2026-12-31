@@ -1,0 +1,6 @@
+.git
+assets
+docs
+csrc/libstrixjet_engine.so
+server/target
+gpucore.*
