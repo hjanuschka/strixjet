@@ -39,7 +39,7 @@ When you point StrixJet at a **BF16 / F16 SafeTensors** directory or a **GGUF** 
 | MoE router gates & shared-expert gates | `FP32` | Small tensors; routing accuracy directly impacts quality |
 | Hyper-Connection inject weights & QSA sparse indexer | `BF16` | Small tensors; sensitive to quantization noise |
 | MTP `eh_proj` (`blk.40.nextn.eh_proj`) | `BF16` | Right half contains an identity residual diagonal (`H·I·H = I`), which is an eigenmatrix of 2D FWHT128 |
-| PLE N-gram embedding tables (e.g. 21.8 GB shard) | Original GGUF (`Q8_0` / `IQ4_NL` / `BF16`) | Zero-copy `mmap` directly from the GGUF shard with background page-cache pre-faulting |
+| PLE N-gram embedding tables (e.g. 21.8 GB shard) | Native GGUF `Q8_0` mmap (optional `Q4_0` cache via `STRIXJET_PLE_Q4`) | Zero-copy `mmap` directly from the GGUF shard on 128 GB systems; optional 4-bit `SJPL1` cache (`21.8 GB → 10.7 GB`, auto-enabled below 96 GB RAM or via `STRIXJET_PLE_Q4=1`) |
 
 **The honest tradeoff:**
 - **First-launch cost**: Packing a 35B MoE model (`Q8_0` → `.strix`) takes ~76 seconds once on GPU; every subsequent start reloads the cached `.strix` in ~2 seconds.
@@ -68,12 +68,12 @@ All measurements taken end-to-end through the Rust HTTP server (`/v1/chat/comple
 
 | Workload | Result | Notes |
 | --- | --- | --- |
-| Code generation (`python_btree`, 512 tok, greedy `temp=0.0`) | **116.1 tok/s** (`4.52s`) | Built-in `blk.40` MTP, HIP Graphs, byte-identical (`cold == cached`) |
-| Code generation (`python_btree`, 512 tok, sampled `temp=1.0`) | **112.5 tok/s** (`4.55s`) | Exact lossless speculative rejection sampling (`seed` deterministic) |
-| Creative long-form poetry (768 tok, sampled `temp=1.0`) | **75 – 83 tok/s** | Default `top_p=0.95`, `top_k=20` with lossless speculative sampling |
-| Plain single-token decode (`T=1`, no speculation) | **72.0 tok/s** (`13.9 ms`) | Fused HC + BF16 parallel router + fused MoE shared expert + DeltaNet |
+| Code generation (`python_btree`, 512 tok, greedy `temp=0.0`) | **117.5 – 121.3 tok/s** (`4.22s`) | Built-in `blk.40` MTP, HIP Graphs, byte-identical (`cold == cached`), Docker & bare-metal parity |
+| Code generation (`python_btree`, 512 tok, sampled `temp=1.0`) | **106 – 119 tok/s** | Exact lossless speculative rejection sampling (`seed` deterministic) |
+| Creative long-form poetry (768 tok, sampled `temp=1.0`) | **86 – 91 tok/s** | Default `top_p=0.95`, `top_k=20` with lossless speculative sampling (`92–101 tok/s` at `temp=0.7`) |
+| Plain single-token decode (`T=1`, no speculation) | **77.5 tok/s** (`12.91 ms`) | Fused HC+inject+FWHT + Split-K HC combine + BF16 parallel router + fused MoE + DeltaNet |
 | 3,006-token prefill (cold / warm prefix cache) | **3.22s** cold / **0.31s** warm | Wave32 WMMA prefill + snapshot restore |
-| First-launch GPU JIT pack (`56 GiB` GGUF → `18 GiB` `.strix`) | **75.8s** | One-time per model; cached reload **~2s** |
+| First-launch GPU JIT pack (`56 GiB` GGUF → `18 GiB` `.strix`) | **41 – 76s** | One-time pack with streaming `POSIX_FADV_DONTNEED`; cached reload **~2–8s** |
 | Structured JSON Schema (`llguidance`) | **Pass** (`1.99s`) | Strict schema-constrained sampling |
 
 ### Other Verified Models
@@ -155,6 +155,7 @@ curl http://127.0.0.1:8731/v1/chat/completions \
 | `STRIXJET_PLD` | `5,6` | Prompt-lookup speculative decoding (`ngram,chain`; `0` to disable) |
 | `STRIXJET_PROMPT_CACHE_MB` | `4096` | RAM budget for prefix KV/recurrent state snapshots |
 | `STRIXJET_PLE_PRELOAD` | `1` | Background sequential pre-fault of mmap'd PLE N-gram tables into page cache |
+| `STRIXJET_PLE_Q4` | *(auto)* | Compress large `Q8_0` PLE tables to cached 4-bit `SJPL1` (`21.8 GB → 10.7 GB`); auto-enabled below 96 GB RAM, set `1` or `0` to force |
 | `STRIXJET_GRAMMAR` | `true` | Enable `llguidance` JSON Schema / grammar-constrained decoding |
 | `STRIXJET_API_KEY` | *(none)* | Optional Bearer token authentication |
 

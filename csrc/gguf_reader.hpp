@@ -5,6 +5,7 @@
 #include "strix_format.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -459,27 +460,193 @@ class PleTableReader {
         return static_cast<uint16_t>(u >> 16);
     }
 
+    static inline uint16_t f32_to_fp16_host(float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        uint32_t sign = (u >> 16) & 0x8000u;
+        int exp = static_cast<int>((u >> 23) & 0xFFu) - 127 + 15;
+        uint32_t mant = u & 0x7FFFFFu;
+        if (exp <= 0) return static_cast<uint16_t>(sign);
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+    }
+
+    static inline uint64_t ple_fnv1a(const std::string& s) {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
+        return h;
+    }
+
+    void start_warmup() {
+        bool do_preload = !(std::getenv("STRIXJET_PLE_PRELOAD") && std::atoi(std::getenv("STRIXJET_PLE_PRELOAD")) == 0);
+        if (do_preload && fsize_ > 0 && fd_ >= 0) {
+            stop_warmup_.store(false, std::memory_order_relaxed);
+            int fd_copy = fd_;
+            size_t total = fsize_;
+            warmup_thread_ = std::thread([this, fd_copy, total]() {
+                constexpr size_t CHUNK = 16u << 20;
+                std::vector<uint8_t> buf(CHUNK);
+                for (size_t off = 0; off < total; off += CHUNK) {
+                    if (stop_warmup_.load(std::memory_order_relaxed)) break;
+                    size_t n = std::min(CHUNK, total - off);
+                    ssize_t r = ::pread(fd_copy, buf.data(), n, static_cast<off_t>(off));
+                    if (r <= 0) break;
+                }
+            });
+        }
+    }
+
+    bool open_ple4_file(const std::string& ple4_path) {
+        int fd = ::open(ple4_path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || st.st_size < 64) { ::close(fd); return false; }
+        size_t fsz = static_cast<size_t>(st.st_size);
+        void* m = ::mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m == MAP_FAILED) { ::close(fd); return false; }
+        uint8_t* mp = static_cast<uint8_t*>(m);
+        if (std::memcmp(mp, "SJPL1\0\0\0", 8) != 0) { ::munmap(m, fsz); ::close(fd); return false; }
+        uint32_t tt = 0, hd = 0;
+        int64_t nr = 0;
+        uint64_t rb = 0;
+        std::memcpy(&tt, mp + 8, 4);
+        std::memcpy(&hd, mp + 12, 4);
+        std::memcpy(&nr, mp + 16, 8);
+        std::memcpy(&rb, mp + 24, 8);
+        if (64 + static_cast<size_t>(nr) * rb > fsz) { ::munmap(m, fsz); ::close(fd); return false; }
+        fd_ = fd;
+        map_ = mp;
+        fsize_ = fsz;
+        type_ = tt;
+        head_dim_ = static_cast<int>(hd);
+        n_rows_ = nr;
+        row_bytes_ = rb;
+        data_ = mp + 64;
+        ::madvise(map_, fsize_, MADV_RANDOM);
+        start_warmup();
+        return true;
+    }
+
+    // Stream-compress large Q8_0 PLE table (e.g. 21.8 GB) into cached 4-bit Q4_0 SJPL1 (11.5 GB)!
+    static bool build_ple4_from_q8(int src_fd, uint64_t src_off, int64_t n_rows, int head_dim,
+                                   const std::string& dst_path) {
+        std::string tmp_path = dst_path + ".tmp";
+        int out_fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (out_fd < 0) return false;
+        int nb = head_dim >> 5;
+        size_t src_rb = static_cast<size_t>(nb) * 34;
+        size_t dst_rb = static_cast<size_t>(nb) * 18;
+        uint8_t hdr[64] = {};
+        std::memcpy(hdr, "SJPL1\0\0\0", 8);
+        uint32_t tt = GGML_Q4_0, hd = static_cast<uint32_t>(head_dim);
+        uint64_t rb64 = dst_rb;
+        std::memcpy(hdr + 8, &tt, 4);
+        std::memcpy(hdr + 12, &hd, 4);
+        std::memcpy(hdr + 16, &n_rows, 8);
+        std::memcpy(hdr + 24, &rb64, 8);
+        if (::write(out_fd, hdr, 64) != 64) { ::close(out_fd); ::unlink(tmp_path.c_str()); return false; }
+
+        int n_threads = std::max(1, std::min(16, static_cast<int>(std::thread::hardware_concurrency())));
+        constexpr int64_t CHUNK_ROWS = 262144; // ~35 MB read -> ~18 MB write
+        std::vector<uint8_t> in_buf(static_cast<size_t>(CHUNK_ROWS) * src_rb);
+        std::vector<uint8_t> out_buf(static_cast<size_t>(CHUNK_ROWS) * dst_rb);
+        uint64_t written_drop = 0;
+
+        for (int64_t r0 = 0; r0 < n_rows; r0 += CHUNK_ROWS) {
+            int64_t nr = std::min(CHUNK_ROWS, n_rows - r0);
+            size_t in_bytes = static_cast<size_t>(nr) * src_rb;
+            size_t out_bytes = static_cast<size_t>(nr) * dst_rb;
+            off_t rd_off = static_cast<off_t>(src_off + static_cast<uint64_t>(r0) * src_rb);
+            size_t got = 0;
+            while (got < in_bytes) {
+                ssize_t n = ::pread(src_fd, in_buf.data() + got, in_bytes - got, rd_off + static_cast<off_t>(got));
+                if (n <= 0) { ::close(out_fd); ::unlink(tmp_path.c_str()); return false; }
+                got += static_cast<size_t>(n);
+            }
+            // Drop read cache on source 21.8 GB GGUF immediately as we stream!
+            (void)::posix_fadvise(src_fd, rd_off, static_cast<off_t>(in_bytes), POSIX_FADV_DONTNEED);
+
+            std::vector<std::thread> pool;
+            pool.reserve(n_threads);
+            for (int ti = 0; ti < n_threads; ++ti) {
+                int64_t beg = (nr * ti) / n_threads;
+                int64_t end = (nr * (ti + 1)) / n_threads;
+                pool.emplace_back([&, beg, end]() {
+                    for (int64_t r = beg; r < end; ++r) {
+                        const uint8_t* sp = in_buf.data() + static_cast<size_t>(r) * src_rb;
+                        uint8_t* dp = out_buf.data() + static_cast<size_t>(r) * dst_rb;
+                        for (int b = 0; b < nb; ++b) {
+                            const uint8_t* sb = sp + b * 34;
+                            uint8_t* db = dp + b * 18;
+                            uint16_t d8_bits; std::memcpy(&d8_bits, sb, 2);
+                            float d8 = fp16_bits_to_f32_host(d8_bits);
+                            const int8_t* qs = reinterpret_cast<const int8_t*>(sb + 2);
+                            int max_q = 0;
+                            for (int i = 0; i < 32; ++i) {
+                                int v = static_cast<int>(qs[i]);
+                                if (std::abs(v) > std::abs(max_q)) max_q = v;
+                            }
+                            float d4 = d8 * static_cast<float>(max_q) / -8.0f;
+                            uint16_t d4_bits = f32_to_fp16_host(d4);
+                            std::memcpy(db, &d4_bits, 2);
+                            float id4 = (max_q != 0) ? (-8.0f / static_cast<float>(max_q)) : 0.0f;
+                            for (int i = 0; i < 16; ++i) {
+                                int q0 = static_cast<int>(static_cast<float>(qs[i]) * id4 + 8.5f);
+                                int q1 = static_cast<int>(static_cast<float>(qs[i + 16]) * id4 + 8.5f);
+                                q0 = std::max(0, std::min(15, q0));
+                                q1 = std::max(0, std::min(15, q1));
+                                db[2 + i] = static_cast<uint8_t>(q0 | (q1 << 4));
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto& th : pool) th.join();
+
+            size_t put = 0;
+            while (put < out_bytes) {
+                ssize_t n = ::write(out_fd, out_buf.data() + put, out_bytes - put);
+                if (n <= 0) { ::close(out_fd); ::unlink(tmp_path.c_str()); return false; }
+                put += static_cast<size_t>(n);
+            }
+            uint64_t cur_off = 64 + static_cast<uint64_t>(r0 + nr) * dst_rb;
+            if (cur_off - written_drop >= (256ULL << 20)) {
+                (void)::posix_fadvise(out_fd, static_cast<off_t>(written_drop),
+                                      static_cast<off_t>(cur_off - written_drop), POSIX_FADV_DONTNEED);
+                written_drop = cur_off;
+            }
+        }
+        (void)::fdatasync(out_fd);
+        (void)::posix_fadvise(out_fd, 0, 0, POSIX_FADV_DONTNEED);
+        ::close(out_fd);
+        if (::rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
+            ::unlink(tmp_path.c_str());
+            return false;
+        }
+        return true;
+    }
+
 public:
     ~PleTableReader() { close(); }
 
-    bool open(const std::string& gguf_path) {
+    bool open(const std::string& gguf_path, const std::string& cache_dir = "") {
         close();
         if (gguf_path.empty()) return false;
-        fd_ = ::open(gguf_path.c_str(), O_RDONLY);
-        if (fd_ < 0) return false;
+        int fd = ::open(gguf_path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
         struct stat st {};
-        ::fstat(fd_, &st);
-        fsize_ = static_cast<size_t>(st.st_size);
-        void* m = ::mmap(nullptr, fsize_, PROT_READ, MAP_PRIVATE, fd_, 0);
-        if (m == MAP_FAILED) { ::close(fd_); fd_ = -1; return false; }
-        map_ = static_cast<uint8_t*>(m);
-        if (std::memcmp(map_, "GGUF", 4) != 0) { close(); return false; }
+        ::fstat(fd, &st);
+        size_t fsz = static_cast<size_t>(st.st_size);
+        void* m = ::mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m == MAP_FAILED) { ::close(fd); return false; }
+        uint8_t* mp = static_cast<uint8_t*>(m);
+        if (std::memcmp(mp, "GGUF", 4) != 0) { ::munmap(m, fsz); ::close(fd); return false; }
 
         size_t pos = 4;
-        auto rpod = [&](auto& o) { std::memcpy(&o, map_ + pos, sizeof(o)); pos += sizeof(o); };
+        auto rpod = [&](auto& o) { std::memcpy(&o, mp + pos, sizeof(o)); pos += sizeof(o); };
         auto rstr = [&]() -> std::string {
             uint64_t n = 0; rpod(n);
-            std::string s(reinterpret_cast<const char*>(map_ + pos), n);
+            std::string s(reinterpret_cast<const char*>(mp + pos), n);
             pos += n;
             return s;
         };
@@ -505,43 +672,78 @@ public:
 
         uint64_t found_off = 0;
         bool found = false;
+        int hd = 128; int64_t nr = 0; uint32_t tt = 0;
         for (uint64_t i = 0; i < n_tensors; ++i) {
             std::string name = rstr();
             uint32_t nd = 0; rpod(nd);
             std::vector<uint64_t> dims(nd);
             for (uint32_t d = 0; d < nd; ++d) rpod(dims[d]);
-            uint32_t tt = 0; uint64_t off = 0; rpod(tt); rpod(off);
+            uint32_t ttype = 0; uint64_t off = 0; rpod(ttype); rpod(off);
             if (name == "per_layer_token_embd.weight") {
                 found = true;
-                head_dim_ = static_cast<int>(dims[0]);
-                n_rows_ = (nd >= 2) ? static_cast<int64_t>(dims[1]) : 0;
-                type_ = tt;
+                hd = static_cast<int>(dims[0]);
+                nr = (nd >= 2) ? static_cast<int64_t>(dims[1]) : 0;
+                tt = ttype;
                 found_off = off;
             }
         }
-        if (!found) { close(); return false; }
+        if (!found) { ::munmap(m, fsz); ::close(fd); return false; }
         uint64_t data_base = ((pos + alignment - 1) / alignment) * alignment;
-        data_ = map_ + data_base + found_off;
-        row_bytes_ = ggml_type_nbytes(type_, head_dim_);
-        ::madvise(map_, fsize_, MADV_RANDOM);
-        // Background sequential 16MB pread into OS page cache (~4-6s for 21.8 GB on Gen4 NVMe)
-        // so random 4KB PLE lookups never stall on SSD!
-        bool do_preload = !(std::getenv("STRIXJET_PLE_PRELOAD") && std::atoi(std::getenv("STRIXJET_PLE_PRELOAD")) == 0);
-        if (do_preload && fsize_ > 0) {
-            stop_warmup_.store(false, std::memory_order_relaxed);
-            int fd_copy = fd_;
-            size_t total = fsize_;
-            warmup_thread_ = std::thread([this, fd_copy, total]() {
-                constexpr size_t CHUNK = 16u << 20;
-                std::vector<uint8_t> buf(CHUNK);
-                for (size_t off = 0; off < total; off += CHUNK) {
-                    if (stop_warmup_.load(std::memory_order_relaxed)) break;
-                    size_t n = std::min(CHUNK, total - off);
-                    ssize_t r = ::pread(fd_copy, buf.data(), n, static_cast<off_t>(off));
-                    if (r <= 0) break;
-                }
-            });
+        uint64_t abs_off = data_base + found_off;
+        size_t rb = ggml_type_nbytes(tt, hd);
+
+        // Optional 4-bit PLE cache (21.8 GB Q8_0 -> 10.7 GB Q4_0):
+        // STRIXJET_PLE_Q4=1 forces 4-bit, =0 forces full Q8_0, unset auto-enables on systems with < 96 GB RAM!
+        bool allow_q4 = false;
+        if (const char* q4_env = std::getenv("STRIXJET_PLE_Q4")) {
+            allow_q4 = (std::atoi(q4_env) != 0);
+        } else {
+            long pages = ::sysconf(_SC_PHYS_PAGES);
+            long ps = ::sysconf(_SC_PAGE_SIZE);
+            uint64_t phys_bytes = (pages > 0 && ps > 0) ? (static_cast<uint64_t>(pages) * static_cast<uint64_t>(ps)) : 0;
+            allow_q4 = (phys_bytes > 0 && phys_bytes < (96ULL << 30));
         }
+        if (allow_q4 && !cache_dir.empty() && tt == GGML_Q8_0 && static_cast<uint64_t>(nr) * rb > (14ULL << 30)) {
+            char hex[32];
+            std::snprintf(hex, sizeof(hex), "%016llx",
+                          static_cast<unsigned long long>(ple_fnv1a("SJPL1|" + gguf_path + "|" + std::to_string(fsz))));
+            std::string ple4_path = cache_dir + "/" + hex + ".ple4";
+            ::munmap(m, fsz);
+            if (!std::filesystem::exists(ple4_path)) {
+                std::fprintf(stderr, "[strixjet] JIT compressing 21.8 GB Q8_0 PLE table -> 4-bit %s ...\n", ple4_path.c_str());
+                auto t0 = std::chrono::steady_clock::now();
+                bool ok = build_ple4_from_q8(fd, abs_off, nr, hd, ple4_path);
+                double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (ok) {
+                    std::fprintf(stderr, "[strixjet] 4-bit PLE cache built in %.2fs (11.5 GB)\n", secs);
+                } else {
+                    std::fprintf(stderr, "[strixjet] WARNING: 4-bit PLE build failed, falling back to raw GGUF mmap\n");
+                }
+            }
+            ::close(fd);
+            if (open_ple4_file(ple4_path)) {
+                std::fprintf(stderr, "[strixjet] mmap 4-bit PLE table: %s (%.2f GB)\n",
+                             ple4_path.c_str(), static_cast<double>(fsize_) / (1024.0 * 1024.0 * 1024.0));
+                return true;
+            }
+            // Fallback to raw GGUF if ple4 failed
+            fd = ::open(gguf_path.c_str(), O_RDONLY);
+            if (fd < 0) return false;
+            m = ::mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (m == MAP_FAILED) { ::close(fd); return false; }
+            mp = static_cast<uint8_t*>(m);
+        }
+
+        fd_ = fd;
+        map_ = mp;
+        fsize_ = fsz;
+        head_dim_ = hd;
+        n_rows_ = nr;
+        type_ = tt;
+        data_ = map_ + abs_off;
+        row_bytes_ = rb;
+        ::madvise(map_, fsize_, MADV_RANDOM);
+        start_warmup();
         return true;
     }
 
@@ -563,7 +765,20 @@ public:
             return;
         }
         const uint8_t* rp = data_ + static_cast<size_t>(row_id) * row_bytes_;
-        if (type_ == GGML_Q8_0) {
+        if (type_ == GGML_Q4_0) {
+            int nb = head_dim_ >> 5;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* bp = rp + b * 18;
+                uint16_t d_bits; std::memcpy(&d_bits, bp, 2);
+                float d = fp16_bits_to_f32_host(d_bits);
+                uint16_t* out = dst + b * 32;
+                for (int i = 0; i < 16; ++i) {
+                    uint8_t q = bp[2 + i];
+                    out[i]      = f32_to_bf16_host(d * static_cast<float>(static_cast<int>(q & 0x0Fu) - 8));
+                    out[i + 16] = f32_to_bf16_host(d * static_cast<float>(static_cast<int>(q >> 4) - 8));
+                }
+            }
+        } else if (type_ == GGML_Q8_0) {
             int nb = head_dim_ >> 5;
             for (int b = 0; b < nb; ++b) {
                 const uint8_t* bp = rp + b * 34;

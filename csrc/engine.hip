@@ -1019,7 +1019,9 @@ public:
                 mtp.block.full_idx = num_full_layers; // QSA slot index for MTP
             }
             if (!cfg.ple_source_path.empty()) {
-                if (ple_reader.open(cfg.ple_source_path)) {
+                std::string cache_dir = get_cache_dir();
+                std::filesystem::create_directories(cache_dir);
+                if (ple_reader.open(cfg.ple_source_path, cache_dir)) {
                     std::fprintf(stderr, "[strixjet] mmap PLE N-gram table: %s\n", cfg.ple_source_path.c_str());
                 } else {
                     std::fprintf(stderr, "[strixjet] WARNING: could not open PLE table %s\n", cfg.ple_source_path.c_str());
@@ -1293,6 +1295,9 @@ public:
             } else if (T <= 4) {
                 hipLaunchKernelGGL((k_sj4_gemv_splitk<4>), dim3(ng, split_k), dim3(256), 0, stream,
                                    w.packed, d_sj4_xh, d_splitk_buf, T, N_pad_eff, w.K_pad, split_k);
+            } else if (T <= 6) {
+                hipLaunchKernelGGL((k_sj4_gemv_splitk<6>), dim3(ng, split_k), dim3(256), 0, stream,
+                                   w.packed, d_sj4_xh, d_splitk_buf, T, N_pad_eff, w.K_pad, split_k);
             } else {
                 hipLaunchKernelGGL((k_sj4_gemv_splitk<9>), dim3(ng, split_k), dim3(256), 0, stream,
                                    w.packed, d_sj4_xh, d_splitk_buf, T, N_pad_eff, w.K_pad, split_k);
@@ -1305,6 +1310,9 @@ public:
         } else if (T <= 4) {
             hipLaunchKernelGGL((k_sj4_gemv_ilp<4, 4>), dim3(ng), dim3(256), 0, stream,
                                w.packed, w.scales, d_sj4_xh, w.bias, y_bf16, y_f32, T, N_eff, N_pad_eff, w.K_pad);
+        } else if (T <= 6) {
+            hipLaunchKernelGGL((k_sj4_gemv_ilp<6, 4>), dim3(ng), dim3(256), 0, stream,
+                               w.packed, w.scales, d_sj4_xh, w.bias, y_bf16, y_f32, T, N_eff, N_pad_eff, w.K_pad);
         } else if (T <= 9) {
             hipLaunchKernelGGL((k_sj4_gemv_ilp<9, 4>), dim3(ng), dim3(256), 0, stream,
                                w.packed, w.scales, d_sj4_xh, w.bias, y_bf16, y_f32, T, N_eff, N_pad_eff, w.K_pad);
@@ -1316,6 +1324,46 @@ public:
 
     void run_sj4(const Sj4Weight& w, const uint16_t* x_bf16, uint16_t* y_bf16, float* y_f32, int T, bool reuse_xh = false) {
         run_sj4_limit(w, x_bf16, y_bf16, y_f32, T, w.N, reuse_xh);
+    }
+
+    // Fused SJ4 Split-K projection + HC 4-Stream Combine (eliminates 40x k_hc_combine_bf16 + d_proj_out round-trip!)
+    void run_sj4_hc_combine(const Sj4Weight& w, const uint16_t* x_bf16, uint16_t* res_hc, uint16_t* scratch_bf16,
+                            int T, bool reuse_xh = false) {
+        int H = cfg.hidden_size;
+        int HC = cfg.hc_count;
+        int ng = w.N_pad / 128;
+        static const bool allow_splitk = !(std::getenv("SJ_SPLITK") && std::atoi(std::getenv("SJ_SPLITK")) == 0);
+        int split_k = 1;
+        if (allow_splitk && T <= 9 && ng < 32 && w.N == H && (H & 127) == 0 && w.N_pad <= 4096 && w.K_pad >= 512) {
+            int max_sk = std::min(16, w.K_pad / 256);
+            int target_sk = (32 + ng - 1) / ng;
+            split_k = std::min(max_sk, std::max(1, target_sk));
+        }
+        if (T <= 9 && split_k > 1) {
+            if (!reuse_xh) {
+                hipLaunchKernelGGL(k_sj4_in_fwht128, dim3(w.K_pad / 128, T), dim3(32), 0, stream,
+                                   x_bf16, d_sj4_xh, T, w.K, w.K_pad);
+            }
+            if (T == 1) {
+                hipLaunchKernelGGL((k_sj4_gemv_splitk<1>), dim3(ng, split_k), dim3(256), 0, stream,
+                                   w.packed, d_sj4_xh, d_splitk_buf, 1, w.N_pad, w.K_pad, split_k);
+            } else if (T <= 4) {
+                hipLaunchKernelGGL((k_sj4_gemv_splitk<4>), dim3(ng, split_k), dim3(256), 0, stream,
+                                   w.packed, d_sj4_xh, d_splitk_buf, T, w.N_pad, w.K_pad, split_k);
+            } else if (T <= 6) {
+                hipLaunchKernelGGL((k_sj4_gemv_splitk<6>), dim3(ng, split_k), dim3(256), 0, stream,
+                                   w.packed, d_sj4_xh, d_splitk_buf, T, w.N_pad, w.K_pad, split_k);
+            } else {
+                hipLaunchKernelGGL((k_sj4_gemv_splitk<9>), dim3(ng, split_k), dim3(256), 0, stream,
+                                   w.packed, d_sj4_xh, d_splitk_buf, T, w.N_pad, w.K_pad, split_k);
+            }
+            hipLaunchKernelGGL(k_sj4_splitk_reduce_hc_combine, dim3(ng, T), dim3(32), 0, stream,
+                               d_splitk_buf, w.scales, w.bias, res_hc, d_hc_inject, T, HC, H, split_k);
+            return;
+        }
+        run_sj4(w, x_bf16, scratch_bf16, nullptr, T, reuse_xh);
+        hipLaunchKernelGGL(k_hc_combine_bf16, dim3(T * HC), dim3(256), 0, stream,
+                           res_hc, scratch_bf16, d_hc_inject, T, HC, H);
     }
 
     // Prepare PLE N-gram embeddings on CPU from mmap'd table & upload to d_ple_emb
@@ -1363,48 +1411,62 @@ public:
         }
     }
 
-    // ---- Qwen4 Hyper-Connection Mix ----
-    void run_hc_mix(const HcWeights& hc, const uint16_t* res_hc, uint16_t* mixed_out, int T, bool compute_inject) {
+    // ---- Qwen4 Hyper-Connection Mix (returns true if d_sj4_xh was populated with FWHT128(mixed_out)!) ----
+    bool run_hc_mix(const HcWeights& hc, const uint16_t* res_hc, uint16_t* mixed_out, int T,
+                    bool compute_inject, bool emit_xh = true) {
         int HC = cfg.hc_count;
         int H = cfg.hidden_size;
         int hc_dim = HC * H;
         float inv_hc = 1.0f / static_cast<float>(HC);
 
-        if (T <= 9 && cfg.hc_lowrank <= 256 && (H & 127) == 0 && (cfg.hc_lowrank & 127) == 0) {
-            // Fast fused decode/verify path: 9 kernels -> 4 kernels (5 with inject), zero d_hc_lo / d_hc_gate round-trips!
+        if (T <= 9 && cfg.hc_lowrank <= 256 && cfg.hc_lowrank == hc.down.N_pad &&
+            (H & 127) == 0 && (cfg.hc_lowrank & 127) == 0) {
+            // Ultra-fused decode/verify path: 9 kernels -> 4 kernels TOTAL (including hc.inject AND output FWHT128!)
             hipLaunchKernelGGL(k_hc_norm_fwht128, dim3(T * HC), dim3(256), 0, stream,
                                res_hc, hc.norm, d_hc_xn, d_sj4_xh, T, HC, H, cfg.rms_norm_eps);
 
             int ng_dn = hc.down.N_pad / 128;
             int split_k = std::min(16, hc.down.K_pad / 256);
+            bool do_inj = (compute_inject && hc.inject != nullptr);
+            int extra_y = do_inj ? ((HC + ng_dn - 1) / ng_dn) : 0;
+            const uint16_t* inj_w = do_inj ? hc.inject : nullptr;
             if (T == 1) {
-                hipLaunchKernelGGL((k_sj4_gemv_splitk<1>), dim3(ng_dn, split_k), dim3(256), 0, stream,
-                                   hc.down.packed, d_sj4_xh, d_splitk_buf, 1, hc.down.N_pad, hc.down.K_pad, split_k);
+                hipLaunchKernelGGL((k_hc_down_splitk_and_inject<1>), dim3(ng_dn, split_k + extra_y), dim3(256), 0, stream,
+                                   hc.down.packed, d_sj4_xh, d_splitk_buf, d_hc_xn, inj_w, d_hc_inject,
+                                   1, hc.down.N_pad, hc.down.K_pad, split_k, HC, hc_dim, inv_hc);
             } else if (T <= 4) {
-                hipLaunchKernelGGL((k_sj4_gemv_splitk<4>), dim3(ng_dn, split_k), dim3(256), 0, stream,
-                                   hc.down.packed, d_sj4_xh, d_splitk_buf, T, hc.down.N_pad, hc.down.K_pad, split_k);
+                hipLaunchKernelGGL((k_hc_down_splitk_and_inject<4>), dim3(ng_dn, split_k + extra_y), dim3(256), 0, stream,
+                                   hc.down.packed, d_sj4_xh, d_splitk_buf, d_hc_xn, inj_w, d_hc_inject,
+                                   T, hc.down.N_pad, hc.down.K_pad, split_k, HC, hc_dim, inv_hc);
+            } else if (T <= 6) {
+                hipLaunchKernelGGL((k_hc_down_splitk_and_inject<6>), dim3(ng_dn, split_k + extra_y), dim3(256), 0, stream,
+                                   hc.down.packed, d_sj4_xh, d_splitk_buf, d_hc_xn, inj_w, d_hc_inject,
+                                   T, hc.down.N_pad, hc.down.K_pad, split_k, HC, hc_dim, inv_hc);
             } else {
-                hipLaunchKernelGGL((k_sj4_gemv_splitk<9>), dim3(ng_dn, split_k), dim3(256), 0, stream,
-                                   hc.down.packed, d_sj4_xh, d_splitk_buf, T, hc.down.N_pad, hc.down.K_pad, split_k);
+                hipLaunchKernelGGL((k_hc_down_splitk_and_inject<9>), dim3(ng_dn, split_k + extra_y), dim3(256), 0, stream,
+                                   hc.down.packed, d_sj4_xh, d_splitk_buf, d_hc_xn, inj_w, d_hc_inject,
+                                   T, hc.down.N_pad, hc.down.K_pad, split_k, HC, hc_dim, inv_hc);
             }
+            // Write FWHT128'd hc_lo into d_hc_lo (separate from d_sj4_xh so k_hc_up_collapse_fused can write d_sj4_xh race-free!)
+            __half* lo_xh = reinterpret_cast<__half*>(d_hc_lo);
             hipLaunchKernelGGL(k_hc_down_reduce_silu_fwht, dim3(ng_dn, T), dim3(32), 0, stream,
-                               d_splitk_buf, hc.down.scales, d_sj4_xh, T, hc.down.N_pad, split_k, inv_hc);
+                               d_splitk_buf, hc.down.scales, lo_xh, T, hc.down.N_pad, split_k, inv_hc);
 
+            __half* xh_dst = emit_xh ? d_sj4_xh : nullptr;
             if (T == 1) {
                 hipLaunchKernelGGL((k_hc_up_collapse_fused<1>), dim3(H / 128), dim3(256), 0, stream,
-                                   hc.up.packed, hc.up.scales, d_sj4_xh, d_hc_xn, mixed_out, 1, HC, H, hc.up.K_pad);
+                                   hc.up.packed, hc.up.scales, lo_xh, d_hc_xn, mixed_out, xh_dst, 1, HC, H, hc.up.K_pad);
             } else if (T <= 4) {
                 hipLaunchKernelGGL((k_hc_up_collapse_fused<4>), dim3(H / 128), dim3(256), 0, stream,
-                                   hc.up.packed, hc.up.scales, d_sj4_xh, d_hc_xn, mixed_out, T, HC, H, hc.up.K_pad);
+                                   hc.up.packed, hc.up.scales, lo_xh, d_hc_xn, mixed_out, xh_dst, T, HC, H, hc.up.K_pad);
+            } else if (T <= 6) {
+                hipLaunchKernelGGL((k_hc_up_collapse_fused<6>), dim3(H / 128), dim3(256), 0, stream,
+                                   hc.up.packed, hc.up.scales, lo_xh, d_hc_xn, mixed_out, xh_dst, T, HC, H, hc.up.K_pad);
             } else {
                 hipLaunchKernelGGL((k_hc_up_collapse_fused<9>), dim3(H / 128), dim3(256), 0, stream,
-                                   hc.up.packed, hc.up.scales, d_sj4_xh, d_hc_xn, mixed_out, T, HC, H, hc.up.K_pad);
+                                   hc.up.packed, hc.up.scales, lo_xh, d_hc_xn, mixed_out, xh_dst, T, HC, H, hc.up.K_pad);
             }
-            if (compute_inject && hc.inject) {
-                hipLaunchKernelGGL(k_hc_inject_matvec, dim3(HC, T), dim3(256), 0, stream,
-                                   d_hc_xn, hc.inject, d_hc_inject, T, HC, hc_dim, inv_hc);
-            }
-            return;
+            return emit_xh;
         }
 
         hipLaunchKernelGGL(k_hc_grouped_rmsnorm, dim3(T * HC), dim3(256), 0, stream,
@@ -1420,17 +1482,19 @@ public:
             hipLaunchKernelGGL(k_bf16_gemm_tiled, dim3((HC + 7) / 8, (T + 15) / 16), dim3(256), 0, stream,
                                d_hc_xn, hc.inject, nullptr, d_hc_inject, T, HC, hc_dim, inv_hc);
         }
+        return false;
     }
 
     // ---- Qwen4 Full GQA / QSA Attention Block ----
     void run_qwen4_full_attn(const LayerWeights& L, const uint16_t* x_in, uint16_t* out_bf16,
                              uint16_t* kc, uint16_t* vc, int qsa_slot,
-                             int T, int pos_offset, const int32_t* pos_ptr, bool use_qsa_sparse) {
+                             int T, int pos_offset, const int32_t* pos_ptr, bool use_qsa_sparse,
+                             bool reuse_xh = false, uint16_t* hc_res_combine = nullptr) {
         int H = cfg.hidden_size;
         int D = cfg.head_dim;
 
-        // Share input FWHT128 across Q, K, V!
-        run_sj4(L.q_proj, x_in, d_q_raw, nullptr, T, false);
+        // Share input FWHT128 across Q, K, V (and directly from run_hc_mix when reuse_xh=true!)
+        run_sj4(L.q_proj, x_in, d_q_raw, nullptr, T, reuse_xh);
         run_sj4(L.k_proj, x_in, d_k,     nullptr, T, true);
         run_sj4(L.v_proj, x_in, d_v,     nullptr, T, true);
 
@@ -1497,12 +1561,16 @@ public:
                                T, cfg.n_heads, cfg.n_kv_heads, D, 0, pos_offset, pos_ptr);
         }
 
-        run_sj4(L.o_proj, d_attn_out, out_bf16, nullptr, T, false);
+        if (hc_res_combine) {
+            run_sj4_hc_combine(L.o_proj, d_attn_out, hc_res_combine, out_bf16, T, false);
+        } else {
+            run_sj4(L.o_proj, d_attn_out, out_bf16, nullptr, T, false);
+        }
     }
 
     // ---- Qwen4 Sparse MoE + Shared Expert Block ----
     void run_qwen4_moe(const LayerWeights& L, const uint16_t* x_in, uint16_t* out_bf16, int T,
-                       uint16_t* hc_res_combine = nullptr) {
+                       uint16_t* hc_res_combine = nullptr, bool reuse_xh = false) {
         int H = cfg.hidden_size;
         int E = cfg.num_experts;
         int topk = cfg.num_experts_per_tok;
@@ -1515,8 +1583,10 @@ public:
                                x_in, L.moe_gate_inp, d_router_logits, T, H, E);
             hipLaunchKernelGGL(k_moe_softmax_topk_fast, dim3(T), dim3(256), 0, stream,
                                d_router_logits, d_topk_idx, d_topk_w, T, E, topk);
-            hipLaunchKernelGGL(k_sj4_in_fwht128, dim3(H / 128, T), dim3(32), 0, stream,
-                               x_in, d_sj4_xh, T, H, H);
+            if (!reuse_xh) {
+                hipLaunchKernelGGL(k_sj4_in_fwht128, dim3(H / 128, T), dim3(32), 0, stream,
+                                   x_in, d_sj4_xh, T, H, H);
+            }
             run_sj4(L.sh_gate, x_in, d_mlp_g, nullptr, T, true);
             run_sj4(L.sh_up,   x_in, d_mlp_u, nullptr, T, true);
         } else {
@@ -1528,14 +1598,19 @@ public:
             } else if (T <= 4) {
                 hipLaunchKernelGGL((k_moe_router_logits_decode_bf16<4>), dim3(rblocks), dim3(256), 0, stream,
                                    x_in, L.moe_gate_inp_bf16, L.sh_gate_inp, d_router_logits, d_sh_gate_scale, T, H, E);
+            } else if (T <= 6) {
+                hipLaunchKernelGGL((k_moe_router_logits_decode_bf16<6>), dim3(rblocks), dim3(256), 0, stream,
+                                   x_in, L.moe_gate_inp_bf16, L.sh_gate_inp, d_router_logits, d_sh_gate_scale, T, H, E);
             } else {
                 hipLaunchKernelGGL((k_moe_router_logits_decode_bf16<9>), dim3(rblocks), dim3(256), 0, stream,
                                    x_in, L.moe_gate_inp_bf16, L.sh_gate_inp, d_router_logits, d_sh_gate_scale, T, H, E);
             }
             hipLaunchKernelGGL(k_moe_softmax_topk_fast, dim3(T), dim3(256), 0, stream,
                                d_router_logits, d_topk_idx, d_topk_w, T, E, topk);
-            hipLaunchKernelGGL(k_sj4_in_fwht128, dim3(H / 128, T), dim3(32), 0, stream,
-                               x_in, d_sj4_xh, T, H, H);
+            if (!reuse_xh) {
+                hipLaunchKernelGGL(k_sj4_in_fwht128, dim3(H / 128, T), dim3(32), 0, stream,
+                                   x_in, d_sj4_xh, T, H, H);
+            }
 
             if (sh_inter == moe_inter) {
                 int n_slots = topk + 1;
@@ -1665,15 +1740,15 @@ public:
                                    d_ple_nc, d_ple_gated, L.ple_conv_w, d_ple_conv_state, d_res_hc, T, hc_dim);
             }
 
-            // Attention / DeltaNet HC Mix
-            run_hc_mix(L.hc_attn, d_res_hc, d_norm, T, true);
+            // Attention / DeltaNet HC Mix (also emits FWHT128(d_norm) -> d_sj4_xh!)
+            bool attn_xh = run_hc_mix(L.hc_attn, d_res_hc, d_norm, T, true, true);
 
             if (L.is_linear) {
                 uint16_t* cs = d_dn_conv + static_cast<size_t>(L.lin_idx) * 3 * dn_c;
                 float*    ds = d_dn_state + static_cast<size_t>(L.lin_idx) * cfg.dn_v_heads * cfg.dn_head_dim * cfg.dn_head_dim;
                 if (L.dn_qkv_z.packed && L.dn_beta_alpha && T <= MAX_VERIFY) {
-                    // Ultra-fast fused decode/verify DeltaNet path (eliminates k_dn_split_qkv_z, k_dn_split_ba, 3x D2D memcpy, AND k_sj4_in_fwht128!)
-                    run_sj4(L.dn_qkv_z, d_norm, d_q_raw, nullptr, T, false);
+                    // Ultra-fast fused decode/verify DeltaNet path (eliminates k_dn_split_qkv_z, k_dn_split_ba, 3x D2D memcpy, 2x FWHT128, AND k_hc_combine_bf16!)
+                    run_sj4(L.dn_qkv_z, d_norm, d_q_raw, nullptr, T, attn_xh);
                     uint16_t* qkv_sv = save_verify_inputs ? (d_dn_qkv_save + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * dn_c) : nullptr;
                     uint16_t* a_sv   = save_verify_inputs ? (d_dn_a_save   + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * cfg.dn_v_heads) : nullptr;
                     uint16_t* b_sv   = save_verify_inputs ? (d_dn_b_save   + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * cfg.dn_v_heads) : nullptr;
@@ -1688,15 +1763,15 @@ public:
                     hipLaunchKernelGGL(k_dn_norm_gate_fwht128, dim3(cfg.dn_v_heads, T), dim3(32), 0, stream,
                                        d_dn_o_f32, d_q_raw, L.dn_norm_w, d_sj4_xh,
                                        cfg.dn_v_heads, dn_c + dn_v_dim, dn_c, cfg.rms_norm_eps, cfg.dn_gate_sigmoid ? 1 : 0);
-                    run_sj4(L.dn_out, d_attn_out, d_proj_out, nullptr, T, true);
+                    run_sj4_hc_combine(L.dn_out, d_attn_out, d_res_hc, d_proj_out, T, true);
                 } else {
                     if (L.dn_qkv_z.packed) {
-                        run_sj4(L.dn_qkv_z, d_norm, d_q_raw, nullptr, T, false);
+                        run_sj4(L.dn_qkv_z, d_norm, d_q_raw, nullptr, T, attn_xh);
                         int64_t tot_qz = static_cast<int64_t>(T) * (dn_c + dn_v_dim);
                         hipLaunchKernelGGL(k_dn_split_qkv_z, dim3(static_cast<unsigned>((tot_qz + 255) / 256)), dim3(256), 0, stream,
                                            d_q_raw, d_dn_qkv_in, d_g, T, dn_c, dn_v_dim);
                     } else {
-                        run_sj4(L.dn_qkv, d_norm, d_dn_qkv_in, nullptr, T, false);
+                        run_sj4(L.dn_qkv, d_norm, d_dn_qkv_in, nullptr, T, attn_xh);
                         run_sj4(L.dn_z,   d_norm, d_g,         nullptr, T, true);
                     }
                     if (L.dn_beta_alpha) {
@@ -1736,23 +1811,21 @@ public:
                     hipLaunchKernelGGL(k_dn_norm_gate, dim3(cfg.dn_v_heads, T), dim3(128), 0, stream,
                                        d_dn_o_f32, d_g, L.dn_norm_w, d_attn_out,
                                        cfg.dn_v_heads, cfg.rms_norm_eps, cfg.dn_gate_sigmoid ? 1 : 0);
-                    run_sj4(L.dn_out, d_attn_out, d_proj_out, nullptr, T, false);
+                    run_sj4_hc_combine(L.dn_out, d_attn_out, d_res_hc, d_proj_out, T, false);
                 }
             } else {
                 uint16_t* kc = d_k_cache + static_cast<size_t>(L.full_idx) * max_ctx * cfg.n_kv_heads * cfg.head_dim;
                 uint16_t* vc = d_v_cache + static_cast<size_t>(L.full_idx) * max_ctx * cfg.n_kv_heads * cfg.head_dim;
-                run_qwen4_full_attn(L, d_norm, d_proj_out, kc, vc, L.full_idx, T, pos_offset, pos_ptr, use_qsa_sparse);
+                run_qwen4_full_attn(L, d_norm, d_proj_out, kc, vc, L.full_idx, T, pos_offset, pos_ptr, use_qsa_sparse,
+                                    attn_xh, d_res_hc);
             }
 
-            hipLaunchKernelGGL(k_hc_combine_bf16, dim3(T * HC), dim3(256), 0, stream,
-                               d_res_hc, d_proj_out, d_hc_inject, T, HC, H);
-
-            // MoE HC Mix -> MoE + Shared Expert -> Fused HC Combine!
-            run_hc_mix(L.hc_ffn, d_res_hc, d_norm, T, true);
+            // MoE HC Mix (also emits FWHT128(d_norm) -> d_sj4_xh!) -> MoE + Shared Expert -> Fused HC Combine!
+            bool ffn_xh = run_hc_mix(L.hc_ffn, d_res_hc, d_norm, T, true, true);
             if (T <= MAX_VERIFY) {
-                run_qwen4_moe(L, d_norm, d_proj_out, T, d_res_hc);
+                run_qwen4_moe(L, d_norm, d_proj_out, T, d_res_hc, ffn_xh);
             } else {
-                run_qwen4_moe(L, d_norm, d_proj_out, T, nullptr);
+                run_qwen4_moe(L, d_norm, d_proj_out, T, nullptr, ffn_xh);
                 hipLaunchKernelGGL(k_hc_combine_bf16, dim3(T * HC), dim3(256), 0, stream,
                                    d_res_hc, d_proj_out, d_hc_inject, T, HC, H);
             }
@@ -1761,8 +1834,8 @@ public:
         // Output HC Mixer -> lm_head -> argmax
         int n_log = all_logits ? T : 1;
         const uint16_t* h_last = all_logits ? d_res_hc : (d_res_hc + static_cast<int64_t>(T - 1) * hc_dim);
-        run_hc_mix(output_hc, h_last, d_norm, n_log, false);
-        run_sj4(lm_head, d_norm, nullptr, d_logits, n_log, false);
+        bool out_xh = run_hc_mix(output_hc, h_last, d_norm, n_log, false, true);
+        run_sj4(lm_head, d_norm, nullptr, d_logits, n_log, out_xh);
         hipLaunchKernelGGL(k_argmax_f32_batch, dim3(n_log), dim3(1024), 0, stream,
                            d_logits, n_log, cfg.vocab_size, d_argmax);
     }
@@ -1781,25 +1854,23 @@ public:
         hipLaunchKernelGGL(k_bf16_gemm_tiled, dim3((H + 7) / 8, (te + 15) / 16), dim3(256), 0, stream,
                            d_mtp_eh_in, mtp.eh_proj, d_mtp_res_hc, nullptr, te, H, 2 * H, 1.0f);
 
-        run_hc_mix(mtp.block.hc_attn, d_mtp_res_hc, d_norm, T, true);
+        bool mtp_attn_xh = run_hc_mix(mtp.block.hc_attn, d_mtp_res_hc, d_norm, T, true, true);
         run_qwen4_full_attn(mtp.block, d_norm, d_proj_out, d_mtp_k_cache, d_mtp_v_cache,
-                            mtp.block.full_idx, T, pos_offset, pos_ptr, use_qsa);
-        hipLaunchKernelGGL(k_hc_combine_bf16, dim3(T * HC), dim3(256), 0, stream,
-                           d_mtp_res_hc, d_proj_out, d_hc_inject, T, HC, H);
+                            mtp.block.full_idx, T, pos_offset, pos_ptr, use_qsa, mtp_attn_xh, d_mtp_res_hc);
 
-        run_hc_mix(mtp.block.hc_ffn, d_mtp_res_hc, d_norm, T, true);
+        bool mtp_ffn_xh = run_hc_mix(mtp.block.hc_ffn, d_mtp_res_hc, d_norm, T, true, true);
         if (T <= MAX_VERIFY) {
-            run_qwen4_moe(mtp.block, d_norm, d_proj_out, T, d_mtp_res_hc);
+            run_qwen4_moe(mtp.block, d_norm, d_proj_out, T, d_mtp_res_hc, mtp_ffn_xh);
         } else {
-            run_qwen4_moe(mtp.block, d_norm, d_proj_out, T, nullptr);
+            run_qwen4_moe(mtp.block, d_norm, d_proj_out, T, nullptr, mtp_ffn_xh);
             hipLaunchKernelGGL(k_hc_combine_bf16, dim3(T * HC), dim3(256), 0, stream,
                                d_mtp_res_hc, d_proj_out, d_hc_inject, T, HC, H);
         }
 
         if (compute_logits) {
-            run_hc_mix(mtp.hc_head, d_mtp_res_hc + static_cast<int64_t>(T - 1) * hc_dim, d_norm, 1, false);
+            bool mtp_out_xh = run_hc_mix(mtp.hc_head, d_mtp_res_hc + static_cast<int64_t>(T - 1) * hc_dim, d_norm, 1, false, true);
             int vl = (v_limit > 0 && v_limit < cfg.vocab_size) ? v_limit : cfg.vocab_size;
-            run_sj4_limit(lm_head, d_norm, nullptr, d_logits, 1, vl, false);
+            run_sj4_limit(lm_head, d_norm, nullptr, d_logits, 1, vl, mtp_out_xh);
             if (extract_topk64) {
                 hipLaunchKernelGGL(k_extract_topk64, dim3(1), dim3(1024), 0, stream,
                                    d_logits, cfg.vocab_size, vl, d_topk64_ids, d_topk64_vals);

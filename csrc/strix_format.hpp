@@ -420,6 +420,7 @@ class StrixWriter {
     std::string tmp_path_;
     FILE* fp_ = nullptr;
     uint64_t data_pos_ = 0;
+    uint64_t dropped_pos_ = 0;
     ModelConfig cfg_;
     std::vector<StrixTensorEntry> entries_;
     // We write data starting at a generous reserved header space (2 MB), then seek back to write exact header!
@@ -459,6 +460,12 @@ public:
         }
         entries_.push_back({name, dtype, shape, data_pos_, static_cast<uint64_t>(nbytes)});
         data_pos_ += nbytes;
+        if (data_pos_ - dropped_pos_ >= (256ULL << 20)) {
+            std::fflush(fp_);
+            (void)::posix_fadvise(fileno(fp_), static_cast<off_t>(dropped_pos_),
+                                  static_cast<off_t>(data_pos_ - dropped_pos_), POSIX_FADV_DONTNEED);
+            dropped_pos_ = data_pos_;
+        }
     }
 
     void finish() {
@@ -489,6 +496,8 @@ public:
         std::fwrite(&hlen, 1, 8, fp_);
         std::fwrite(hdr.data(), 1, hdr.size(), fp_);
         std::fflush(fp_);
+        (void)::fdatasync(fileno(fp_));
+        (void)::posix_fadvise(fileno(fp_), 0, 0, POSIX_FADV_DONTNEED);
         std::fclose(fp_);
         fp_ = nullptr;
         if (std::rename(tmp_path_.c_str(), path_.c_str()) != 0) {

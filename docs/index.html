@@ -403,7 +403,7 @@
       <div class="specs">
         <div class="spec">
           <div class="spec-k">Qwen4-35B-A3B</div>
-          <div class="spec-v">112–116 t/s</div>
+          <div class="spec-v">117–121 t/s</div>
           <div class="spec-s">Code decode · 512K ctx · MTP</div>
         </div>
         <div class="spec">
@@ -511,8 +511,8 @@
             </tr>
             <tr>
               <td>PLE N-gram embedding tables</td>
-              <td class="num">Native GGUF mmap</td>
-              <td>Read directly from disk/page cache (<code>Q8_0</code> / <code>IQ4_NL</code> / <code>BF16</code>) without duplicating into VRAM</td>
+              <td class="num">Native GGUF mmap (opt. Q4)</td>
+              <td>Read directly from disk/page cache (<code>Q8_0</code> / <code>IQ4_NL</code> / <code>BF16</code>) without duplicating into VRAM; optional 4-bit cache (<code>21.8 GB → 10.7 GB</code>) auto-enabled below 96 GB RAM or via <code>STRIXJET_PLE_Q4=1</code></td>
             </tr>
           </tbody>
         </table>
@@ -584,23 +584,23 @@
           <tbody>
             <tr>
               <td>Code generation (<code>python_btree</code>, 512 tok, greedy)</td>
-              <td class="num">116.1 tok/s (4.52 s)</td>
-              <td>Built-in <code>blk.40</code> MTP, HIP Graphs, byte-identical (<code>cold == cached</code>)</td>
+              <td class="num">117.5 – 121.3 tok/s</td>
+              <td>Built-in <code>blk.40</code> MTP, HIP Graphs, byte-identical (<code>cold == cached</code>), Docker &amp; bare-metal parity</td>
             </tr>
             <tr>
               <td>Code generation (<code>python_btree</code>, 512 tok, <code>temp=1.0</code>)</td>
-              <td class="num">112.5 tok/s (4.55 s)</td>
+              <td class="num">106 – 119 tok/s</td>
               <td>Exact lossless speculative rejection sampling (<code>seed</code> deterministic)</td>
             </tr>
             <tr>
               <td>Creative long-form poetry (768 tok, <code>temp=1.0</code>)</td>
-              <td class="num">75 – 83 tok/s</td>
-              <td>Default <code>top_p=0.95</code>, <code>top_k=20</code> with lossless speculative sampling</td>
+              <td class="num">86 – 91 tok/s</td>
+              <td>Default <code>top_p=0.95</code>, <code>top_k=20</code> with lossless speculative sampling (<code>92–101 tok/s</code> at <code>temp=0.7</code>)</td>
             </tr>
             <tr>
               <td>Plain single-token decode (<code>T=1</code>, no speculation)</td>
-              <td class="num">72.0 tok/s (13.9 ms)</td>
-              <td>Fused HC + BF16 parallel router + fused MoE shared expert + DeltaNet</td>
+              <td class="num">77.5 tok/s (12.91 ms)</td>
+              <td>Fused HC+inject+FWHT + Split-K HC combine + BF16 parallel router + fused MoE + DeltaNet</td>
             </tr>
             <tr>
               <td>3,006-token prompt (cold vs. warm cache)</td>
@@ -609,8 +609,8 @@
             </tr>
             <tr>
               <td>First-launch GPU JIT pack (56 GiB → 18 GiB)</td>
-              <td class="num">75.8 s</td>
-              <td>One-time pack; subsequent cached loads ~2.0 s</td>
+              <td class="num">41 – 76 s</td>
+              <td>One-time pack with streaming <code>POSIX_FADV_DONTNEED</code>; cached reload ~2–8 s</td>
             </tr>
             <tr>
               <td>Strict JSON Schema (<code>llguidance</code>)</td>
