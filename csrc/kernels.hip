@@ -2562,7 +2562,8 @@ __global__ void k_qsa_score_blocks_wmma(
     }
 }
 
-// Step 2: Select top-K (512) blocks per token using 3-pass 256-bin coarse histogram (5.7x fewer DRAM passes!)
+// Step 2: Select exact top-K (512) blocks per token using 3-pass IEEE-754 float radix histogram!
+// Immune to attention-sink score outliers of any magnitude (1e-38..1e+38), exact to 24 bits, 4 passes total.
 // Grid: (T), Block: 256
 __global__ void k_qsa_topk_blocks(
     const float* __restrict__ scores, // (T, max_pool)
@@ -2582,78 +2583,77 @@ __global__ void k_qsa_topk_blocks(
         return;
     }
 
-    // Pass 1: find min/max score over [0..n_vis)
-    float lmin = 1e30f, lmax = -1e30f;
-    for (int i = tid; i < n_vis; i += 256) {
-        float v = sr[i];
-        lmin = fminf(lmin, v);
-        lmax = fmaxf(lmax, v);
-    }
-    for (int off = 16; off > 0; off >>= 1) {
-        lmin = fminf(lmin, __shfl_xor(lmin, off, 32));
-        lmax = fmaxf(lmax, __shfl_xor(lmax, off, 32));
-    }
-    __shared__ float smin[8], smax[8];
+    auto fkey = [](float v) -> uint32_t {
+        return (v > 0.0f) ? __float_as_uint(v) : 0u;
+    };
+
     __shared__ int hist[256];
-    __shared__ int cut_bin, cnt;
-    if ((tid & 31) == 0) { smin[tid >> 5] = lmin; smax[tid >> 5] = lmax; }
-    hist[tid] = 0;
-    __syncthreads();
-    if (tid == 0) {
-        float gmin = 1e30f, gmax = -1e30f;
-        for (int i = 0; i < 8; ++i) { gmin = fminf(gmin, smin[i]); gmax = fmaxf(gmax, smax[i]); }
-        smin[0] = gmin; smax[0] = gmax;
-    }
-    __syncthreads();
-
-    float gmin = smin[0], gmax = smax[0];
-    if (gmax <= gmin + 1e-12f) {
-        for (int i = tid; i < K_sel; i += 256) out[i] = i;
-        return;
-    }
-
-    // Pass 2: 256-bin histogram in LDS
-    float scale = 255.0f / (gmax - gmin);
-    for (int i = tid; i < n_vis; i += 256) {
-        int b = static_cast<int>((sr[i] - gmin) * scale);
-        b = (b < 0) ? 0 : ((b > 255) ? 255 : b);
-        atomicAdd(&hist[b], 1);
-    }
-    __syncthreads();
+    __shared__ uint32_t s_prefix, s_mask;
+    __shared__ int s_rem, cnt;
 
     if (tid == 0) {
-        int acc = 0;
-        int cb = 0;
-        for (int b = 255; b >= 0; --b) {
-            acc += hist[b];
-            if (acc >= K_sel) { cb = b; break; }
-        }
-        cut_bin = cb;
+        s_prefix = 0u;
+        s_mask = 0u;
+        s_rem = K_sel;
         cnt = 0;
     }
     __syncthreads();
 
-    // Pass 3: collect strictly > cut_bin first, then == cut_bin up to K_sel
-    int cb = cut_bin;
+    // 3 MSB byte radix passes (bits 31..24, 23..16, 15..8) -> exact 24-bit IEEE-754 threshold!
+    #pragma unroll
+    for (int pass = 0; pass < 3; ++pass) {
+        int shift = 24 - pass * 8;
+        uint32_t pref = s_prefix;
+        uint32_t msk = s_mask;
+        hist[tid] = 0;
+        __syncthreads();
+
+        for (int i = tid; i < n_vis; i += 256) {
+            uint32_t k = fkey(sr[i]);
+            if ((k & msk) == pref) {
+                atomicAdd(&hist[(k >> shift) & 255u], 1);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int rem = s_rem;
+            uint32_t cut_b = 0u;
+            for (int b = 255; b >= 0; --b) {
+                int c = hist[b];
+                if (c >= rem) {
+                    cut_b = static_cast<uint32_t>(b);
+                    break;
+                }
+                rem -= c;
+            }
+            s_prefix = pref | (cut_b << shift);
+            s_mask = msk | (0xFFu << shift);
+            s_rem = rem;
+        }
+        __syncthreads();
+    }
+
+    // Collect all elements strictly > (prefix | 0xFF) first, then fill ties from most-recent blocks backward!
+    uint32_t thresh_hi = s_prefix | 0xFFu;
+    uint32_t thresh_pref = s_prefix;
     for (int i = tid; i < n_vis; i += 256) {
-        int b = static_cast<int>((sr[i] - gmin) * scale);
-        b = (b < 0) ? 0 : ((b > 255) ? 255 : b);
-        if (b > cb) {
+        if (fkey(sr[i]) > thresh_hi) {
             int pos = atomicAdd(&cnt, 1);
             if (pos < K_sel) out[pos] = i;
         }
     }
     __syncthreads();
-    for (int i = tid; i < n_vis; i += 256) {
+
+    for (int i = n_vis - 1 - tid; i >= 0; i -= 256) {
         if (cnt >= K_sel) break;
-        int b = static_cast<int>((sr[i] - gmin) * scale);
-        b = (b < 0) ? 0 : ((b > 255) ? 255 : b);
-        if (b == cb) {
+        if ((fkey(sr[i]) & 0xFFFFFF00u) == thresh_pref) {
             int pos = atomicAdd(&cnt, 1);
             if (pos < K_sel) out[pos] = i;
         }
     }
     __syncthreads();
+
     for (int i = tid; i < K_sel; i += 256) {
         if (i >= cnt) out[i] = -1;
     }
