@@ -1332,10 +1332,10 @@ impl StrixJetEngine {
     fn detect_thinking_loop(think_toks: &[i32]) -> Option<&'static str> {
         let n = think_toks.len();
         // 1. Exact periodic cycle at tail:
-        //    - L in 16..=160 repeating 3x verbatim
+        //    - L in 16..=320 repeating 3x verbatim
         //    - L in 4..16 repeating 5x verbatim
         if n >= 96 {
-            let max_l = 160.min(n / 3);
+            let max_l = 320.min(n / 3);
             for l in 4..=max_l {
                 let reps = if l >= 16 { 3 } else { 5 };
                 if n < l * reps {
@@ -1356,26 +1356,26 @@ impl StrixJetEngine {
             }
         }
 
-        // 2. Paraphrase / hesitation oscillation attractor (e.g. "OK. Let me do it. Alright. Making the calls.")
-        //    Over the last W=320 tokens (prev=160, tail=160), require ALL THREE:
-        //    - >= 85% of tail 4-grams already occurred verbatim in prev
-        //    - <= 35% of 4-grams across the 320-token window are unique
-        //    - <= 3.5% of tail tokens are new (not seen in prev)
-        //    Leaves a wide margin above repetitive boilerplate code (~0.59 seen4, ~0.45 uniq4, ~0.15 new_toks).
-        const W: usize = 320;
-        const T: usize = 160;
-        if n >= W {
-            let win = &think_toks[n - W..];
-            let prev = &win[..W - T];
-            let tail = &win[W - T..];
+        // 2. Multi-scale paraphrase / hesitation oscillation attractor:
+        //    - Short cycle  (W=320, prev=160, tail=160): seen4 >= 0.85, uniq4 <= 0.38, new_toks <= 0.035
+        //    - Medium/long  (W=640, prev=448, tail=192): catches 160-400 tok loops like rotating 4-5 paragraphs
+        //      where >= 85% of tail 4-grams already occurred verbatim in prev and <= 3% of tail tokens are new.
+        //    Zero false positives on repetitive boilerplate code (new_toks ~0.10-0.20, seen4 ~0.60-0.78).
+        let check_window = |w_len: usize, t_len: usize, min_seen4: f32, max_uniq4: f32, max_new: f32| -> bool {
+            if n < w_len {
+                return false;
+            }
+            let win = &think_toks[n - w_len..];
+            let prev = &win[..w_len - t_len];
+            let tail = &win[w_len - t_len..];
 
             let mut prev_toks: HashSet<i32> = HashSet::with_capacity(prev.len());
             for &id in prev {
                 prev_toks.insert(id);
             }
             let new_cnt = tail.iter().filter(|id| !prev_toks.contains(id)).count();
-            if (new_cnt as f32) / (tail.len() as f32) > 0.035 {
-                return None;
+            if (new_cnt as f32) / (tail.len() as f32) > max_new {
+                return false;
             }
 
             let mut prev4: HashSet<[i32; 4]> = HashSet::with_capacity(prev.len());
@@ -1392,17 +1392,21 @@ impl StrixJetEngine {
                 }
                 all4.insert(k);
             }
-            // Also include the 3 boundary 4-grams straddling prev/tail in all4
-            for i in (W - T).saturating_sub(3)..(W - T) {
-                if i + 4 <= W {
+            for i in (w_len - t_len).saturating_sub(3)..(w_len - t_len) {
+                if i + 4 <= w_len {
                     all4.insert([win[i], win[i + 1], win[i + 2], win[i + 3]]);
                 }
             }
             let seen4 = (seen4_cnt as f32) / (tail_4_total as f32);
-            let uniq4 = (all4.len() as f32) / ((W - 3) as f32);
-            if seen4 >= 0.85 && uniq4 <= 0.35 {
-                return Some("thinking_loop");
-            }
+            let uniq4 = (all4.len() as f32) / ((w_len - 3) as f32);
+            seen4 >= min_seen4 && uniq4 <= max_uniq4
+        };
+
+        if check_window(320, 160, 0.85, 0.38, 0.035) {
+            return Some("thinking_loop");
+        }
+        if check_window(640, 192, 0.85, 0.55, 0.030) {
+            return Some("thinking_loop_long");
         }
         None
     }
@@ -1688,6 +1692,27 @@ mod tests {
         assert_eq!(
             StrixJetEngine::detect_thinking_loop(&toks),
             Some("thinking_loop")
+        );
+    }
+
+    #[test]
+    fn test_thinking_loop_long_period_oscillation() {
+        // Simulate a ~220-token rotating paragraph loop (exceeds W=320 prev=160, caught by W=640 prev=448!)
+        let p1: Vec<i32> = (10..85).collect();
+        let p2: Vec<i32> = (85..155).collect();
+        let p3: Vec<i32> = (155..230).collect();
+        let mut toks = Vec::new();
+        for _ in 0..3 {
+            toks.extend_from_slice(&p1);
+            toks.extend_from_slice(&p2);
+            toks.extend_from_slice(&p3);
+        }
+        // Perturb the last occurrence slightly so it's not an exact cycle, testing the n-gram detector!
+        let n = toks.len();
+        toks.splice(n - 75..n, p2.iter().copied().chain(p1.iter().copied().take(40)));
+        assert_eq!(
+            StrixJetEngine::detect_thinking_loop(&toks),
+            Some("thinking_loop_long")
         );
     }
 

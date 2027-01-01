@@ -14,15 +14,19 @@
 #include "kernels.hip"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -547,7 +551,7 @@ static std::string ensure_strix_cache(const std::string& input_path, std::string
     fs::create_directories(cache_dir);
 
     std::ostringstream sig;
-    sig << "SJX1_v3|" << fs::canonical(p).string();
+    sig << "SJX1_v4|" << fs::canonical(p).string();
     if (fs::is_directory(p)) {
         std::vector<fs::path> files;
         for (const auto& de : fs::directory_iterator(p)) {
@@ -729,6 +733,84 @@ static std::string ensure_strix_cache(const std::string& input_path, std::string
 // ============================================================================
 // Unified StrixJet GPU Engine (SJX1 + SJ4 Wave32 + Qwen4 MoE/MTP + HIP Graphs)
 // ============================================================================
+// Lightweight dynamic work-stealing thread pool for parallel PLE N-gram table lookups
+// Saturates NVMe queue depth (32+) during cold prefills so random page faults never stall GPU!
+class PleWorkerPool {
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::function<void(int, int)> fn_;
+    std::atomic<int> next_idx_{0};
+    int total_items_ = 0;
+    int chunk_size_ = 8;
+    uint64_t gen_ = 0;
+    int active_ = 0;
+    bool stop_ = false;
+
+public:
+    explicit PleWorkerPool(int n_threads = 0) {
+        if (n_threads <= 0) {
+            int hw = static_cast<int>(std::thread::hardware_concurrency());
+            n_threads = std::min(32, std::max(4, hw));
+        }
+        workers_.reserve(n_threads);
+        for (int i = 0; i < n_threads; ++i) {
+            workers_.emplace_back([this]() {
+                uint64_t my_gen = 0;
+                for (;;) {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_work_.wait(lk, [&]() { return stop_ || gen_ != my_gen; });
+                    if (stop_) return;
+                    my_gen = gen_;
+                    auto f = fn_;
+                    int tot = total_items_;
+                    int ch = chunk_size_;
+                    lk.unlock();
+
+                    for (;;) {
+                        int b = next_idx_.fetch_add(ch, std::memory_order_relaxed);
+                        if (b >= tot) break;
+                        int e = std::min(tot, b + ch);
+                        f(b, e);
+                    }
+
+                    lk.lock();
+                    if (--active_ == 0) cv_done_.notify_one();
+                }
+            });
+        }
+    }
+
+    ~PleWorkerPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        for (auto& w : workers_) if (w.joinable()) w.join();
+    }
+
+    void parallel_for(int total, int chunk, std::function<void(int, int)> fn) {
+        if (total <= chunk || workers_.empty()) {
+            fn(0, total);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = std::move(fn);
+            total_items_ = total;
+            chunk_size_ = chunk;
+            next_idx_.store(0, std::memory_order_relaxed);
+            active_ = static_cast<int>(workers_.size());
+            ++gen_;
+        }
+        cv_work_.notify_all();
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&]() { return active_ == 0; });
+    }
+};
+
 struct StateSnapshot {
     int pos = 0;
     int mtp_pos = 0;
@@ -754,6 +836,7 @@ public:
     bool is_qwen4 = false;
     std::string resolved_tokenizer_path;
     PleTableReader ple_reader;
+    PleWorkerPool ple_pool;
     hipStream_t stream = nullptr;
 
     int max_ctx = 32768;
@@ -1385,6 +1468,7 @@ public:
     }
 
     // Prepare PLE N-gram embeddings on CPU from mmap'd table & upload to d_ple_emb
+    // Parallelized across 32 work-stealing threads for T > 32 to saturate NVMe queue depth!
     void upload_ple_for_tokens(const int32_t* ids, int T) {
         if (!is_qwen4 || cfg.ple_layer < 0 || !ple_reader.is_open()) return;
         int n_gram = cfg.ple_ngram_size;
@@ -1393,27 +1477,35 @@ public:
         int n_heads = (n_gram - 1) * per_gram;
         int ple_dim = n_heads * hd;
 
-        for (int t = 0; t < T; ++t) {
-            int32_t ctx[4] = {};
-            ctx[0] = ids[t];
-            bool cut = false;
-            for (int s = 1; s < n_gram; ++s) {
-                int32_t pt = cut ? -1 : ((t >= s) ? ids[t - s] : prev_tok[2 - (s - t)]);
-                cut = cut || pt < 0 || pt == cfg.ple_eos_id;
-                ctx[s] = cut ? cfg.ple_eos_id : pt;
-            }
-            uint16_t* dst = h_ple_emb + static_cast<size_t>(t) * ple_dim;
-            for (int n = 2; n <= n_gram; ++n) {
-                uint64_t mixed = static_cast<uint64_t>(ctx[0]) * cfg.ple_multipliers[0];
-                for (int j = 1; j < n; ++j) mixed ^= static_cast<uint64_t>(ctx[j]) * cfg.ple_multipliers[j];
-                int base = (n - 2) * per_gram;
-                for (int g = 0; g < per_gram; ++g) {
-                    int h_i = base + g;
-                    int64_t row = static_cast<int64_t>(mixed % static_cast<uint64_t>(cfg.ple_head_vocab_sizes[h_i]))
-                                  + cfg.ple_head_offsets[h_i];
-                    ple_reader.lookup_row_bf16(row, dst + h_i * hd);
+        auto do_range = [&](int t_beg, int t_end) {
+            for (int t = t_beg; t < t_end; ++t) {
+                int32_t ctx[4] = {};
+                ctx[0] = ids[t];
+                bool cut = false;
+                for (int s = 1; s < n_gram; ++s) {
+                    int32_t pt = cut ? -1 : ((t >= s) ? ids[t - s] : prev_tok[2 - (s - t)]);
+                    cut = cut || pt < 0 || pt == cfg.ple_eos_id;
+                    ctx[s] = cut ? cfg.ple_eos_id : pt;
+                }
+                uint16_t* dst = h_ple_emb + static_cast<size_t>(t) * ple_dim;
+                for (int n = 2; n <= n_gram; ++n) {
+                    uint64_t mixed = static_cast<uint64_t>(ctx[0]) * cfg.ple_multipliers[0];
+                    for (int j = 1; j < n; ++j) mixed ^= static_cast<uint64_t>(ctx[j]) * cfg.ple_multipliers[j];
+                    int base = (n - 2) * per_gram;
+                    for (int g = 0; g < per_gram; ++g) {
+                        int h_i = base + g;
+                        int64_t row = static_cast<int64_t>(mixed % static_cast<uint64_t>(cfg.ple_head_vocab_sizes[h_i]))
+                                      + cfg.ple_head_offsets[h_i];
+                        ple_reader.lookup_row_bf16(row, dst + h_i * hd);
+                    }
                 }
             }
+        };
+
+        if (T > 32) {
+            ple_pool.parallel_for(T, 8, do_range);
+        } else {
+            do_range(0, T);
         }
         HIP_CHECK(hipMemcpyAsync(d_ple_emb, h_ple_emb, static_cast<size_t>(T) * ple_dim * sizeof(uint16_t),
                                  hipMemcpyHostToDevice, stream));
