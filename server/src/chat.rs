@@ -351,9 +351,11 @@ pub fn parse_tool_calls(text: &str, tools: Option<&[Value]>) -> (Option<String>,
     }
     static TC_RE: OnceLock<Regex> = OnceLock::new();
     static FN_RE: OnceLock<Regex> = OnceLock::new();
+    static FN_OPEN_RE: OnceLock<Regex> = OnceLock::new();
     static PM_RE: OnceLock<Regex> = OnceLock::new();
-    let tc_re = TC_RE.get_or_init(|| Regex::new(r"(?s)<tool_call>\s*(.*?)\s*</tool_call>").unwrap());
-    let fn_re = FN_RE.get_or_init(|| Regex::new(r"(?s)<function=([^>\s]+)>\s*(.*?)\s*</function>").unwrap());
+    let tc_re = TC_RE.get_or_init(|| Regex::new(r"(?s)<tool_call>\s*(.*?)\s*(?:</tool_call>|$)").unwrap());
+    let fn_re = FN_RE.get_or_init(|| Regex::new(r"(?s)<function=([^>\s]+)>\s*(.*?)\s*(?:</function>|$)").unwrap());
+    let fn_open_re = FN_OPEN_RE.get_or_init(|| Regex::new(r"(?s)<parameter=([^>\s]+)>\n?(.*)").unwrap());
     let pm_re = PM_RE.get_or_init(|| Regex::new(r"(?s)<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>").unwrap());
 
     let mut tool_schemas: HashMap<String, Map<String, Value>> = HashMap::new();
@@ -381,17 +383,31 @@ pub fn parse_tool_calls(text: &str, tools: Option<&[Value]>) -> (Option<String>,
 
     let mut calls = Vec::new();
     for cap in tc_re.captures_iter(text) {
-        let block = &cap[1];
+        let block = cap[1].trim();
         if let Some(fcap) = fn_re.captures(block) {
             let name = fcap[1].trim();
             let body = &fcap[2];
             let props = tool_schemas.get(name);
             let mut args = Map::new();
+            let mut matched_end = 0usize;
             for pcap in pm_re.captures_iter(body) {
                 let k = pcap[1].trim().to_string();
                 let v = &pcap[2];
                 let schema = props.and_then(|p| p.get(&k));
                 args.insert(k, coerce_param(v, schema));
+                if let Some(m) = pcap.get(0) {
+                    matched_end = m.end();
+                }
+            }
+            // Recover an unclosed trailing <parameter=k>v if the model omitted </parameter>
+            let tail = &body[matched_end..];
+            if let Some(ocap) = fn_open_re.captures(tail) {
+                let k = ocap[1].trim().to_string();
+                let v = ocap[2].trim_end_matches('\n');
+                if !args.contains_key(&k) {
+                    let schema = props.and_then(|p| p.get(&k));
+                    args.insert(k, coerce_param(v, schema));
+                }
             }
             let uid = Uuid::new_v4().simple().to_string();
             calls.push(json!({
@@ -402,6 +418,26 @@ pub fn parse_tool_calls(text: &str, tools: Option<&[Value]>) -> (Option<String>,
                     "arguments": serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string()),
                 }
             }));
+        } else if block.starts_with('{') {
+            // Fallback for JSON-formatted <tool_call>{"name": "...", "arguments": {...}}</tool_call>
+            if let Ok(jv) = serde_json::from_str::<Value>(block) {
+                if let Some(name) = jv.get("name").and_then(|v| v.as_str()) {
+                    let args_str = match jv.get("arguments") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()),
+                        None => "{}".to_string(),
+                    };
+                    let uid = Uuid::new_v4().simple().to_string();
+                    calls.push(json!({
+                        "id": format!("call_{}", &uid[..24]),
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": args_str,
+                        }
+                    }));
+                }
+            }
         }
     }
 

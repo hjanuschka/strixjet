@@ -517,12 +517,12 @@ impl StrixJetEngine {
         let mut all_toks: Vec<i32> = Vec::with_capacity(prompt_n + max_tokens);
         all_toks.extend_from_slice(&req.prompt_ids);
 
-        // O(1) incremental UTF-8-safe rolling window decoders
+        // O(1) incremental UTF-8-safe rolling window decoders (never drops split multi-byte UTF-8 chars)
         struct IncrDec {
             think_win_ids: Vec<u32>,
-            think_win_str: String,
+            think_emitted: usize,
             ans_win_ids: Vec<u32>,
-            ans_win_str: String,
+            ans_emitted: usize,
             ans_str_emitted: String,
             strip_leading_nl: bool,
         }
@@ -535,26 +535,38 @@ impl StrixJetEngine {
                     self.think_win_ids.push(tid as u32);
                     let raw = eng.tok.decode(&self.think_win_ids, false).unwrap_or_default();
                     let full = eng.clean_special(&raw);
-                    let delta = full.get(self.think_win_str.len()..).unwrap_or("").to_string();
-                    self.think_win_str = full;
-                    if self.think_win_ids.len() >= 24 && !self.think_win_str.ends_with('\u{FFFD}') {
+                    let valid_end = full.trim_end_matches('\u{FFFD}').len();
+                    let delta = if valid_end > self.think_emitted && full.is_char_boundary(self.think_emitted) {
+                        let d = full[self.think_emitted..valid_end].to_string();
+                        self.think_emitted = valid_end;
+                        d
+                    } else {
+                        String::new()
+                    };
+                    if self.think_win_ids.len() >= 24 && valid_end == full.len() {
                         let keep = self.think_win_ids[self.think_win_ids.len() - 4..].to_vec();
                         self.think_win_ids = keep;
                         let r2 = eng.tok.decode(&self.think_win_ids, false).unwrap_or_default();
-                        self.think_win_str = eng.clean_special(&r2);
+                        self.think_emitted = eng.clean_special(&r2).len();
                     }
                     delta
                 } else {
                     self.ans_win_ids.push(tid as u32);
                     let raw = eng.tok.decode(&self.ans_win_ids, false).unwrap_or_default();
                     let full = eng.clean_special(&raw);
-                    let mut delta = full.get(self.ans_win_str.len()..).unwrap_or("").to_string();
-                    self.ans_win_str = full;
-                    if self.ans_win_ids.len() >= 24 && !self.ans_win_str.ends_with('\u{FFFD}') {
+                    let valid_end = full.trim_end_matches('\u{FFFD}').len();
+                    let mut delta = if valid_end > self.ans_emitted && full.is_char_boundary(self.ans_emitted) {
+                        let d = full[self.ans_emitted..valid_end].to_string();
+                        self.ans_emitted = valid_end;
+                        d
+                    } else {
+                        String::new()
+                    };
+                    if self.ans_win_ids.len() >= 24 && valid_end == full.len() {
                         let keep = self.ans_win_ids[self.ans_win_ids.len() - 4..].to_vec();
                         self.ans_win_ids = keep;
                         let r2 = eng.tok.decode(&self.ans_win_ids, false).unwrap_or_default();
-                        self.ans_win_str = eng.clean_special(&r2);
+                        self.ans_emitted = eng.clean_special(&r2).len();
                     }
                     if self.strip_leading_nl {
                         let trimmed = delta.trim_start_matches('\n').to_string();
@@ -572,9 +584,9 @@ impl StrixJetEngine {
         }
         let mut dec = IncrDec {
             think_win_ids: Vec::with_capacity(32),
-            think_win_str: String::new(),
+            think_emitted: 0,
             ans_win_ids: Vec::with_capacity(32),
-            ans_win_str: String::new(),
+            ans_emitted: 0,
             ans_str_emitted: String::new(),
             strip_leading_nl: false,
         };

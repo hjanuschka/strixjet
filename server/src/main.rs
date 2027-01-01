@@ -403,6 +403,8 @@ async fn post_chat_completions(
         let rid = short_id("chatcmpl");
         let created = unix_now();
         let model = state.cfg.model_id.clone();
+        let tools_owned: Option<Vec<Value>> = tools.map(|t| t.to_vec());
+        let has_tools = tools_owned.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
 
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         tokio::spawn(async move {
@@ -418,6 +420,10 @@ async fn post_chat_completions(
                 return;
             }
 
+            let mut content_buf = String::new();
+            let mut in_tool_call = false;
+            const TC_OPEN: &str = "<tool_call>";
+
             loop {
                 let maybe_ev = tokio::select! {
                     _ = sse_tx.closed() => {
@@ -429,31 +435,141 @@ async fn post_chat_completions(
                 let Some(ev) = maybe_ev else { break };
                 match ev {
                     GenEvent::Token { text, thinking, .. } => {
-                        let delta = if thinking {
-                            json!({"reasoning_content": text})
+                        if thinking {
+                            let chunk = json!({
+                                "id": rid,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model,
+                                "choices": [{"index": 0, "delta": {"reasoning_content": text}, "finish_reason": Value::Null}],
+                            });
+                            if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                                cancel.store(1, Ordering::Relaxed);
+                                break;
+                            }
+                        } else if !has_tools {
+                            let chunk = json!({
+                                "id": rid,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model,
+                                "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": Value::Null}],
+                            });
+                            if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                                cancel.store(1, Ordering::Relaxed);
+                                break;
+                            }
                         } else {
-                            json!({"content": text})
-                        };
-                        let chunk = json!({
-                            "id": rid,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model,
-                            "choices": [{"index": 0, "delta": delta, "finish_reason": Value::Null}],
-                        });
-                        if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
-                            cancel.store(1, Ordering::Relaxed);
-                            break;
+                            content_buf.push_str(&text);
+                            if !in_tool_call {
+                                if let Some(idx) = content_buf.find(TC_OPEN) {
+                                    let prefix = content_buf[..idx].to_string();
+                                    content_buf = content_buf[idx..].to_string();
+                                    in_tool_call = true;
+                                    if !prefix.is_empty() {
+                                        let chunk = json!({
+                                            "id": rid,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": model,
+                                            "choices": [{"index": 0, "delta": {"content": prefix}, "finish_reason": Value::Null}],
+                                        });
+                                        if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                                            cancel.store(1, Ordering::Relaxed);
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    // Hold back only a trailing partial prefix of "<tool_call>"
+                                    let mut hold = 0usize;
+                                    let max_h = (TC_OPEN.len() - 1).min(content_buf.len());
+                                    for h in (1..=max_h).rev() {
+                                        let start = content_buf.len() - h;
+                                        if content_buf.is_char_boundary(start) && TC_OPEN.starts_with(&content_buf[start..]) {
+                                            hold = h;
+                                            break;
+                                        }
+                                    }
+                                    let flush_end = content_buf.len() - hold;
+                                    if flush_end > 0 {
+                                        let emit = content_buf[..flush_end].to_string();
+                                        content_buf.drain(..flush_end);
+                                        let chunk = json!({
+                                            "id": rid,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": model,
+                                            "choices": [{"index": 0, "delta": {"content": emit}, "finish_reason": Value::Null}],
+                                        });
+                                        if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                                            cancel.store(1, Ordering::Relaxed);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     GenEvent::Done {
-                        finish_reason,
+                        mut finish_reason,
                         prompt_tokens,
                         completion_tokens,
                         cached_tokens,
                         reasoning_details,
                         timings,
                     } => {
+                        if has_tools && !content_buf.is_empty() {
+                            let (rem_content, tool_calls) = parse_tool_calls(&content_buf, tools_owned.as_deref());
+                            if let Some(rem) = rem_content {
+                                if !rem.is_empty() {
+                                    let chunk = json!({
+                                        "id": rid,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model,
+                                        "choices": [{"index": 0, "delta": {"content": rem}, "finish_reason": Value::Null}],
+                                    });
+                                    let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
+                                }
+                            }
+                            if !tool_calls.is_empty() {
+                                for (i, tc) in tool_calls.iter().enumerate() {
+                                    // Standard OpenAI 2-chunk SSE tool_calls sequence (header then arguments)
+                                    let head_chunk = json!({
+                                        "id": rid,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model,
+                                        "choices": [{"index": 0, "delta": {"tool_calls": [{
+                                            "index": i,
+                                            "id": tc["id"],
+                                            "type": "function",
+                                            "function": {
+                                                "name": tc["function"]["name"],
+                                                "arguments": "",
+                                            }
+                                        }]}, "finish_reason": Value::Null}],
+                                    });
+                                    let _ = sse_tx.send(Ok(Event::default().data(head_chunk.to_string())));
+                                    let args_chunk = json!({
+                                        "id": rid,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model,
+                                        "choices": [{"index": 0, "delta": {"tool_calls": [{
+                                            "index": i,
+                                            "function": {
+                                                "arguments": tc["function"]["arguments"],
+                                            }
+                                        }]}, "finish_reason": Value::Null}],
+                                    });
+                                    let _ = sse_tx.send(Ok(Event::default().data(args_chunk.to_string())));
+                                }
+                                if finish_reason == "stop" {
+                                    finish_reason = "tool_calls".to_string();
+                                }
+                            }
+                        }
                         let mut end = json!({
                             "id": rid,
                             "object": "chat.completion.chunk",
