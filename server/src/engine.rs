@@ -310,7 +310,12 @@ impl StrixJetEngine {
     }
 
     pub fn cache_report(&self) -> Value {
-        let st = self.state.lock().unwrap();
+        let Ok(st) = self.state.try_lock() else {
+            return json!({
+                "enabled": self.cfg.prompt_cache_enabled,
+                "busy": true,
+            });
+        };
         let hit_rate = if st.cache_hits + st.cache_misses > 0 {
             st.cache_hits as f64 / (st.cache_hits + st.cache_misses) as f64
         } else {
@@ -336,7 +341,9 @@ impl StrixJetEngine {
     }
 
     pub fn metrics_prometheus(&self) -> String {
-        let st = self.state.lock().unwrap();
+        let Ok(st) = self.state.try_lock() else {
+            return "# strixjet engine busy\nstrixjet_engine_busy 1\n".to_string();
+        };
         format!(
             "# HELP strixjet_requests_total Total inference requests\n\
              # TYPE strixjet_requests_total counter\n\
@@ -498,6 +505,8 @@ impl StrixJetEngine {
         let mut reasoning_tokens: usize = 0;
         let mut gen_think_count: usize = 0;
         let mut think_toks: Vec<i32> = Vec::with_capacity(512);
+        let mut think_first_ws: Option<bool> = None;
+        let mut think_last_ws: bool = false;
         let mut think_loop_reason: Option<&'static str> = None;
         let mut closed_at: Option<usize> = None;
         let mut closed_by: Option<&'static str> = None;
@@ -643,6 +652,9 @@ impl StrixJetEngine {
                         if need_l { Some(&mut st.logits_buf) } else { None },
                         true,
                     );
+                    if gen_think_count >= 128 && think_first_ws == Some(false) && !think_last_ws {
+                        self.cache_store(st, &all_toks, false);
+                    }
                     let nxt = Self::select_token(
                         a,
                         need_l,
@@ -680,6 +692,12 @@ impl StrixJetEngine {
 
             let delta = dec.push(self, tok_id, in_thinking, track_stop);
             if !delta.is_empty() {
+                if in_thinking {
+                    if think_first_ws.is_none() {
+                        think_first_ws = Some(delta.chars().next().map(|c| c.is_whitespace()).unwrap_or(false));
+                    }
+                    think_last_ws = delta.chars().last().map(|c| c.is_whitespace()).unwrap_or(false);
+                }
                 if !in_thinking && track_stop {
                     let mut hit_stop = false;
                     for stop_s in &req.stop {
@@ -1089,8 +1107,9 @@ impl StrixJetEngine {
         let pred_s = (t_end - t_prefill).as_secs_f64().max(1e-6);
         let prompt_ms = (prompt_s * 10000.0).round() / 10.0;
         let pred_ms = (pred_s * 10000.0).round() / 10.0;
-        let prompt_tps = if prompt_n > 0 {
-            ((prompt_n as f64 / prompt_s) * 1000.0).round() / 1000.0
+        let uncached_n = prompt_n.saturating_sub(cached_tokens);
+        let prompt_tps = if uncached_n > 0 {
+            ((uncached_n as f64 / prompt_s) * 1000.0).round() / 1000.0
         } else {
             0.0
         };
@@ -1145,8 +1164,8 @@ impl StrixJetEngine {
         if !self.cfg.prompt_cache_enabled || key.len() < 4 {
             return;
         }
-        // OOM guard for 512k context: ~65MB DeltaNet/PLE state + 22,528 B/tok KV cache
-        let est_bytes = 65u64 * 1024 * 1024 + (key.len() as u64) * 22528;
+        // OOM guard for 512k context: ~65MB DeltaNet/PLE state + ~11,456 B/tok INT8 KV cache
+        let est_bytes = 65u64 * 1024 * 1024 + (key.len() as u64) * 11600;
         if est_bytes > st.cache_max_bytes {
             return;
         }
@@ -1160,6 +1179,35 @@ impl StrixJetEngine {
             let old = st.cache.remove(pos);
             st.ffi.snapshot_free(old.snap_id);
             st.cache_bytes = st.cache_bytes.saturating_sub(old.bytes);
+        }
+
+        // Replace obsolete strict-prefix parent snapshots of THIS same conversation BEFORE
+        // allocating the new snapshot or running LRU eviction so sibling conversations are NEVER
+        // evicted when one conversation advances!
+        let mut i = 0;
+        while i < st.cache.len() {
+            let e_len = st.cache[i].key.len();
+            if e_len < key.len() && key[..e_len] == st.cache[i].key[..] {
+                let old = st.cache.remove(i);
+                st.ffi.snapshot_free(old.snap_id);
+                st.cache_bytes = st.cache_bytes.saturating_sub(old.bytes);
+            } else {
+                i += 1;
+            }
+        }
+
+        // Evict LRU entries BEFORE allocating the new snapshot to keep peak host RAM bounded
+        while !st.cache.is_empty()
+            && (st.cache_bytes + est_bytes > st.cache_max_bytes || st.cache.len() >= st.cache_max_entries)
+        {
+            if let Some((lru_idx, _)) = st.cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+                let ev = st.cache.remove(lru_idx);
+                st.ffi.snapshot_free(ev.snap_id);
+                st.cache_bytes = st.cache_bytes.saturating_sub(ev.bytes);
+                st.cache_evicted += 1;
+            } else {
+                break;
+            }
         }
 
         let t0 = Instant::now();

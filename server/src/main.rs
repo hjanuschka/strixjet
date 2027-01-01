@@ -599,7 +599,9 @@ async fn post_chat_completions(
         });
 
         let stream = UnboundedReceiverStream::new(sse_rx);
-        return Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+        return Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(10)).text("keepalive"))
+            .into_response();
     }
 
     let mut content_text = String::new();

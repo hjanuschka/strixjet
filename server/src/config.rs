@@ -201,7 +201,7 @@ impl Config {
             pld_ngram,
             pld_chain,
             prompt_cache_enabled: env_bool("STRIXJET_PROMPT_CACHE", true),
-            prompt_cache_mb: env_usize("STRIXJET_PROMPT_CACHE_MB", 12288).max(128),
+            prompt_cache_mb: env_usize("STRIXJET_PROMPT_CACHE_MB", 16384).max(128),
         })
     }
 }

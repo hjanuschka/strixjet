@@ -738,9 +738,9 @@ struct StateSnapshot {
     bool has_mtp_h = false;
     uint8_t* h_blob = nullptr;
     size_t total_bytes = 0;
-    size_t off_k = 0, off_v = 0, off_dn = 0, off_dnc = 0;
+    size_t off_k = 0, off_ks = 0, off_v = 0, off_vs = 0, off_dn = 0, off_dnc = 0;
     size_t off_ple_c = 0, off_idx_pool = 0, off_idx_ring = 0;
-    size_t off_mtp_k = 0, off_mtp_v = 0, off_mtp_h = 0, off_logits = 0;
+    size_t off_mtp_k = 0, off_mtp_ks = 0, off_mtp_v = 0, off_mtp_vs = 0, off_mtp_h = 0, off_logits = 0;
 };
 
 class StrixJetEngine {
@@ -748,6 +748,7 @@ public:
     static constexpr int MAX_CHUNK = 2048;
     static constexpr int MAX_VERIFY = 10;
     static constexpr int QSA_K_SEL = 512;
+    static constexpr int KV_SNAP_CHUNK = 8192;
 
     ModelConfig cfg;
     bool is_qwen4 = false;
@@ -872,6 +873,8 @@ public:
     float*    d_topk64_vals = nullptr;    // (MAX_VERIFY, 64)
     int32_t*  h_topk64_ids = nullptr;
     float*    h_topk64_vals = nullptr;
+    int8_t*   d_kv_snap_q = nullptr;
+    uint16_t* d_kv_snap_s = nullptr;
 
     int32_t*  d_mtp_pos_var = nullptr;    // (1,) device position var for HIP-graphed MTP
     hipGraphExec_t mtp_graph_exec = nullptr;
@@ -1216,6 +1219,8 @@ public:
         HIP_CHECK(hipMalloc(&d_topk64_vals, MAX_VERIFY * 64 * sizeof(float)));
         HIP_CHECK(hipHostMalloc(&h_topk64_ids, MAX_VERIFY * 64 * sizeof(int32_t), hipHostMallocDefault));
         HIP_CHECK(hipHostMalloc(&h_topk64_vals, MAX_VERIFY * 64 * sizeof(float), hipHostMallocDefault));
+        HIP_CHECK(hipMalloc(&d_kv_snap_q, static_cast<size_t>(KV_SNAP_CHUNK) * cfg.n_kv_heads * cfg.head_dim));
+        HIP_CHECK(hipMalloc(&d_kv_snap_s, static_cast<size_t>(KV_SNAP_CHUNK) * cfg.n_kv_heads * sizeof(uint16_t)));
 
         reset();
         std::fprintf(stderr, "[strixjet] loaded arch=%s L=%d (full=%d lin=%d) H=%d Q=%d KV=%d D=%d E=%d/%d V=%d mtp=%d ctx=%d\n",
@@ -1228,7 +1233,7 @@ public:
     ~StrixJetEngine() {
         for (int t = 0; t <= MAX_VERIFY; ++t) if (graph_exec[t]) (void)hipGraphExecDestroy(graph_exec[t]);
         if (mtp_graph_exec) (void)hipGraphExecDestroy(mtp_graph_exec);
-        for (auto& kv : snapshots) if (kv.second.h_blob) (void)hipHostFree(kv.second.h_blob);
+        for (auto& kv : snapshots) if (kv.second.h_blob) std::free(kv.second.h_blob);
         for (void* p : weight_allocs) (void)hipFree(p);
         auto fre = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
         auto hfre = [](auto*& p) { if (p) { (void)hipHostFree(p); p = nullptr; } };
@@ -1252,6 +1257,7 @@ public:
         fre(d_sj4_xh); fre(d_splitk_buf); fre(d_router_logits); fre(d_sh_gate_scale);
         fre(d_logits); fre(d_argmax); hfre(h_argmax);
         fre(d_topk64_ids); fre(d_topk64_vals); hfre(h_topk64_ids); hfre(h_topk64_vals);
+        fre(d_kv_snap_q); fre(d_kv_snap_s);
         if (stream) (void)hipStreamDestroy(stream);
     }
 
@@ -2444,8 +2450,10 @@ public:
         s.has_mtp_h = has_mtp_h;
 
         auto a256 = [](size_t n) { return (n + 255u) & ~size_t(255u); };
-        size_t lkv = static_cast<size_t>(cur_pos) * cfg.n_kv_heads * cfg.head_dim * sizeof(uint16_t);
-        size_t kv_tot = static_cast<size_t>(num_full_layers) * lkv;
+        size_t lkv_q = static_cast<size_t>(cur_pos) * cfg.n_kv_heads * cfg.head_dim;
+        size_t lkv_s = static_cast<size_t>(cur_pos) * cfg.n_kv_heads * sizeof(uint16_t);
+        size_t kv_q_tot = static_cast<size_t>(num_full_layers) * lkv_q;
+        size_t kv_s_tot = static_cast<size_t>(num_full_layers) * lkv_s;
         int dn_c = 2 * cfg.dn_k_heads * cfg.dn_head_dim + cfg.dn_v_heads * cfg.dn_head_dim;
         size_t dn_b = static_cast<size_t>(num_lin_layers) * cfg.dn_v_heads * cfg.dn_head_dim * cfg.dn_head_dim * sizeof(float);
         size_t dnc_b = static_cast<size_t>(num_lin_layers) * 3 * dn_c * sizeof(uint16_t);
@@ -2455,30 +2463,53 @@ public:
         size_t idx_p_one = n_pool * cfg.indexer_head_dim * sizeof(uint16_t);
         size_t idx_p_b = (d_idx_k_pool && n_pool > 0) ? (static_cast<size_t>(num_qsa_layers) * idx_p_one) : 0;
         size_t idx_r_b = d_idx_k_ring ? (static_cast<size_t>(num_qsa_layers) * 4 * cfg.indexer_head_dim * sizeof(uint16_t)) : 0;
-        size_t mtp_kv_b = (mtp.present && mtp_pos > 0) ? (static_cast<size_t>(mtp_pos) * cfg.n_kv_heads * cfg.head_dim * sizeof(uint16_t)) : 0;
+        size_t mtp_kv_q = (mtp.present && mtp_pos > 0) ? (static_cast<size_t>(mtp_pos) * cfg.n_kv_heads * cfg.head_dim) : 0;
+        size_t mtp_kv_s = (mtp.present && mtp_pos > 0) ? (static_cast<size_t>(mtp_pos) * cfg.n_kv_heads * sizeof(uint16_t)) : 0;
         size_t mtp_h_b = (mtp.present && has_mtp_h) ? (static_cast<size_t>(hc_dim) * sizeof(uint16_t)) : 0;
         size_t log_b = include_logits ? (static_cast<size_t>(cfg.vocab_size) * sizeof(float)) : 0;
 
         size_t off = 0;
-        s.off_k = off;        off += a256(kv_tot);
-        s.off_v = off;        off += a256(kv_tot);
+        s.off_k = off;        off += a256(kv_q_tot);
+        s.off_ks = off;       off += a256(kv_s_tot);
+        s.off_v = off;        off += a256(kv_q_tot);
+        s.off_vs = off;       off += a256(kv_s_tot);
         s.off_dn = off;       off += a256(dn_b);
         s.off_dnc = off;      off += a256(dnc_b);
         s.off_ple_c = off;    off += a256(ple_b);
         s.off_idx_pool = off; off += a256(idx_p_b);
         s.off_idx_ring = off; off += a256(idx_r_b);
-        s.off_mtp_k = off;    off += a256(mtp_kv_b);
-        s.off_mtp_v = off;    off += a256(mtp_kv_b);
+        s.off_mtp_k = off;    off += a256(mtp_kv_q);
+        s.off_mtp_ks = off;   off += a256(mtp_kv_s);
+        s.off_mtp_v = off;    off += a256(mtp_kv_q);
+        s.off_mtp_vs = off;   off += a256(mtp_kv_s);
         s.off_mtp_h = off;    off += a256(mtp_h_b);
         s.off_logits = off;   off += a256(log_b);
         s.total_bytes = std::max<size_t>(off, 256);
 
-        HIP_CHECK(hipHostMalloc(&s.h_blob, s.total_bytes, hipHostMallocDefault));
-        if (lkv > 0) {
+        // Use regular pageable host RAM (never locks pinned DMA memory or starves Linux page cache!)
+        s.h_blob = static_cast<uint8_t*>(std::malloc(s.total_bytes));
+        if (!s.h_blob) return -1;
+
+        auto pack_kv = [&](const uint16_t* d_src, uint8_t* h_q, uint8_t* h_s, int n_pos) {
+            for (int p0 = 0; p0 < n_pos; p0 += KV_SNAP_CHUNK) {
+                int np = std::min(KV_SNAP_CHUNK, n_pos - p0);
+                int nv = np * cfg.n_kv_heads;
+                const uint16_t* sp = d_src + static_cast<size_t>(p0) * cfg.n_kv_heads * cfg.head_dim;
+                hipLaunchKernelGGL(k_kv_pack_bf16_to_i8, dim3(nv), dim3(256), 0, stream,
+                                   sp, d_kv_snap_q, d_kv_snap_s, nv, cfg.head_dim);
+                size_t qo = static_cast<size_t>(p0) * cfg.n_kv_heads * cfg.head_dim;
+                size_t so = static_cast<size_t>(p0) * cfg.n_kv_heads * sizeof(uint16_t);
+                HIP_CHECK(hipMemcpyAsync(h_q + qo, d_kv_snap_q, static_cast<size_t>(nv) * cfg.head_dim, hipMemcpyDeviceToHost, stream));
+                HIP_CHECK(hipMemcpyAsync(h_s + so, d_kv_snap_s, static_cast<size_t>(nv) * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
+                HIP_CHECK(hipStreamSynchronize(stream));
+            }
+        };
+
+        if (cur_pos > 0) {
             size_t stride = static_cast<size_t>(max_ctx) * cfg.n_kv_heads * cfg.head_dim;
             for (int f = 0; f < num_full_layers; ++f) {
-                HIP_CHECK(hipMemcpyAsync(s.h_blob + s.off_k + f * lkv, d_k_cache + f * stride, lkv, hipMemcpyDeviceToHost, stream));
-                HIP_CHECK(hipMemcpyAsync(s.h_blob + s.off_v + f * lkv, d_v_cache + f * stride, lkv, hipMemcpyDeviceToHost, stream));
+                pack_kv(d_k_cache + f * stride, s.h_blob + s.off_k + f * lkv_q, s.h_blob + s.off_ks + f * lkv_s, cur_pos);
+                pack_kv(d_v_cache + f * stride, s.h_blob + s.off_v + f * lkv_q, s.h_blob + s.off_vs + f * lkv_s, cur_pos);
             }
         }
         if (dn_b > 0) {
@@ -2503,9 +2534,9 @@ public:
                                          r_one, hipMemcpyDeviceToHost, stream));
             }
         }
-        if (mtp_kv_b > 0) {
-            HIP_CHECK(hipMemcpyAsync(s.h_blob + s.off_mtp_k, d_mtp_k_cache, mtp_kv_b, hipMemcpyDeviceToHost, stream));
-            HIP_CHECK(hipMemcpyAsync(s.h_blob + s.off_mtp_v, d_mtp_v_cache, mtp_kv_b, hipMemcpyDeviceToHost, stream));
+        if (mtp_kv_q > 0) {
+            pack_kv(d_mtp_k_cache, s.h_blob + s.off_mtp_k, s.h_blob + s.off_mtp_ks, mtp_pos);
+            pack_kv(d_mtp_v_cache, s.h_blob + s.off_mtp_v, s.h_blob + s.off_mtp_vs, mtp_pos);
         }
         if (mtp_h_b > 0) {
             HIP_CHECK(hipMemcpyAsync(s.h_blob + s.off_mtp_h, d_mtp_h_trunk, mtp_h_b, hipMemcpyDeviceToHost, stream));
@@ -2532,12 +2563,28 @@ public:
         prev_tok[1] = s.prev_tok[1];
         has_mtp_h = s.has_mtp_h;
 
-        size_t lkv = static_cast<size_t>(s.pos) * cfg.n_kv_heads * cfg.head_dim * sizeof(uint16_t);
-        if (lkv > 0) {
+        auto unpack_kv = [&](const uint8_t* h_q, const uint8_t* h_s, uint16_t* d_dst, int n_pos) {
+            for (int p0 = 0; p0 < n_pos; p0 += KV_SNAP_CHUNK) {
+                int np = std::min(KV_SNAP_CHUNK, n_pos - p0);
+                int nv = np * cfg.n_kv_heads;
+                size_t qo = static_cast<size_t>(p0) * cfg.n_kv_heads * cfg.head_dim;
+                size_t so = static_cast<size_t>(p0) * cfg.n_kv_heads * sizeof(uint16_t);
+                HIP_CHECK(hipMemcpyAsync(d_kv_snap_q, h_q + qo, static_cast<size_t>(nv) * cfg.head_dim, hipMemcpyHostToDevice, stream));
+                HIP_CHECK(hipMemcpyAsync(d_kv_snap_s, h_s + so, static_cast<size_t>(nv) * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+                uint16_t* dp = d_dst + static_cast<size_t>(p0) * cfg.n_kv_heads * cfg.head_dim;
+                hipLaunchKernelGGL(k_kv_unpack_i8_to_bf16, dim3(nv), dim3(256), 0, stream,
+                                   d_kv_snap_q, d_kv_snap_s, dp, nv, cfg.head_dim);
+                HIP_CHECK(hipStreamSynchronize(stream));
+            }
+        };
+
+        if (s.pos > 0) {
+            size_t lkv_q = static_cast<size_t>(s.pos) * cfg.n_kv_heads * cfg.head_dim;
+            size_t lkv_s = static_cast<size_t>(s.pos) * cfg.n_kv_heads * sizeof(uint16_t);
             size_t stride = static_cast<size_t>(max_ctx) * cfg.n_kv_heads * cfg.head_dim;
             for (int f = 0; f < num_full_layers; ++f) {
-                HIP_CHECK(hipMemcpyAsync(d_k_cache + f * stride, s.h_blob + s.off_k + f * lkv, lkv, hipMemcpyHostToDevice, stream));
-                HIP_CHECK(hipMemcpyAsync(d_v_cache + f * stride, s.h_blob + s.off_v + f * lkv, lkv, hipMemcpyHostToDevice, stream));
+                unpack_kv(s.h_blob + s.off_k + f * lkv_q, s.h_blob + s.off_ks + f * lkv_s, d_k_cache + f * stride, s.pos);
+                unpack_kv(s.h_blob + s.off_v + f * lkv_q, s.h_blob + s.off_vs + f * lkv_s, d_v_cache + f * stride, s.pos);
             }
         }
         int dn_c = 2 * cfg.dn_k_heads * cfg.dn_head_dim + cfg.dn_v_heads * cfg.dn_head_dim;
@@ -2568,9 +2615,8 @@ public:
             }
         }
         if (mtp.present && s.mtp_pos > 0) {
-            size_t mtp_kv_b = static_cast<size_t>(s.mtp_pos) * cfg.n_kv_heads * cfg.head_dim * sizeof(uint16_t);
-            HIP_CHECK(hipMemcpyAsync(d_mtp_k_cache, s.h_blob + s.off_mtp_k, mtp_kv_b, hipMemcpyHostToDevice, stream));
-            HIP_CHECK(hipMemcpyAsync(d_mtp_v_cache, s.h_blob + s.off_mtp_v, mtp_kv_b, hipMemcpyHostToDevice, stream));
+            unpack_kv(s.h_blob + s.off_mtp_k, s.h_blob + s.off_mtp_ks, d_mtp_k_cache, s.mtp_pos);
+            unpack_kv(s.h_blob + s.off_mtp_v, s.h_blob + s.off_mtp_vs, d_mtp_v_cache, s.mtp_pos);
         }
         if (mtp.present && s.has_mtp_h) {
             HIP_CHECK(hipMemcpyAsync(d_mtp_h_trunk, s.h_blob + s.off_mtp_h, static_cast<size_t>(hc_dim) * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
@@ -2587,7 +2633,7 @@ public:
     void snapshot_free(int snap_id) {
         auto it = snapshots.find(snap_id);
         if (it != snapshots.end()) {
-            if (it->second.h_blob) (void)hipHostFree(it->second.h_blob);
+            if (it->second.h_blob) std::free(it->second.h_blob);
             snapshots.erase(it);
         }
     }
