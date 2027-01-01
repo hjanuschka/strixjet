@@ -3,7 +3,7 @@ mod config;
 mod engine;
 mod ffi;
 
-use crate::chat::{parse_tool_calls, render_chat_for_arch};
+use crate::chat::{parse_tool_calls, render_chat_for_arch, ToolCallStreamParser, ToolStreamDelta};
 use crate::config::{Cli, Config};
 use crate::engine::{StrixJetEngine, GenEvent, GenRequest};
 use axum::extract::{Path as AxumPath, Request, State};
@@ -430,9 +430,48 @@ async fn post_chat_completions(
                 return;
             }
 
-            let mut content_buf = String::new();
-            let mut in_tool_call = false;
-            const TC_OPEN: &str = "<tool_call>";
+            let mut tc_parser = ToolCallStreamParser::new();
+            let send_delta = |delta: ToolStreamDelta,
+                              sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>|
+             -> bool {
+                let chunk = match delta {
+                    ToolStreamDelta::Content(text) => json!({
+                        "id": rid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": Value::Null}],
+                    }),
+                    ToolStreamDelta::ToolCallHead { index, id, name } => json!({
+                        "id": rid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {"tool_calls": [{
+                            "index": index,
+                            "id": id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": "",
+                            }
+                        }]}, "finish_reason": Value::Null}],
+                    }),
+                    ToolStreamDelta::ToolCallArgs { index, arguments } => json!({
+                        "id": rid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {"tool_calls": [{
+                            "index": index,
+                            "function": {
+                                "arguments": arguments,
+                            }
+                        }]}, "finish_reason": Value::Null}],
+                    }),
+                };
+                sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_ok()
+            };
 
             loop {
                 let maybe_ev = tokio::select! {
@@ -470,53 +509,16 @@ async fn post_chat_completions(
                                 break;
                             }
                         } else {
-                            content_buf.push_str(&text);
-                            if !in_tool_call {
-                                if let Some(idx) = content_buf.find(TC_OPEN) {
-                                    let prefix = content_buf[..idx].to_string();
-                                    content_buf = content_buf[idx..].to_string();
-                                    in_tool_call = true;
-                                    if !prefix.is_empty() {
-                                        let chunk = json!({
-                                            "id": rid,
-                                            "object": "chat.completion.chunk",
-                                            "created": created,
-                                            "model": model,
-                                            "choices": [{"index": 0, "delta": {"content": prefix}, "finish_reason": Value::Null}],
-                                        });
-                                        if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
-                                            cancel.store(1, Ordering::Relaxed);
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    // Hold back only a trailing partial prefix of "<tool_call>"
-                                    let mut hold = 0usize;
-                                    let max_h = (TC_OPEN.len() - 1).min(content_buf.len());
-                                    for h in (1..=max_h).rev() {
-                                        let start = content_buf.len() - h;
-                                        if content_buf.is_char_boundary(start) && TC_OPEN.starts_with(&content_buf[start..]) {
-                                            hold = h;
-                                            break;
-                                        }
-                                    }
-                                    let flush_end = content_buf.len() - hold;
-                                    if flush_end > 0 {
-                                        let emit = content_buf[..flush_end].to_string();
-                                        content_buf.drain(..flush_end);
-                                        let chunk = json!({
-                                            "id": rid,
-                                            "object": "chat.completion.chunk",
-                                            "created": created,
-                                            "model": model,
-                                            "choices": [{"index": 0, "delta": {"content": emit}, "finish_reason": Value::Null}],
-                                        });
-                                        if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
-                                            cancel.store(1, Ordering::Relaxed);
-                                            break;
-                                        }
-                                    }
+                            let mut closed = false;
+                            for delta in tc_parser.push(&text, tools_owned.as_deref()) {
+                                if !send_delta(delta, &sse_tx) {
+                                    cancel.store(1, Ordering::Relaxed);
+                                    closed = true;
+                                    break;
                                 }
+                            }
+                            if closed {
+                                break;
                             }
                         }
                     }
@@ -528,56 +530,12 @@ async fn post_chat_completions(
                         reasoning_details,
                         timings,
                     } => {
-                        if has_tools && !content_buf.is_empty() {
-                            let (rem_content, tool_calls) = parse_tool_calls(&content_buf, tools_owned.as_deref());
-                            if let Some(rem) = rem_content {
-                                if !rem.is_empty() {
-                                    let chunk = json!({
-                                        "id": rid,
-                                        "object": "chat.completion.chunk",
-                                        "created": created,
-                                        "model": model,
-                                        "choices": [{"index": 0, "delta": {"content": rem}, "finish_reason": Value::Null}],
-                                    });
-                                    let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
-                                }
+                        if has_tools {
+                            for delta in tc_parser.finish(tools_owned.as_deref()) {
+                                let _ = send_delta(delta, &sse_tx);
                             }
-                            if !tool_calls.is_empty() {
-                                for (i, tc) in tool_calls.iter().enumerate() {
-                                    // Standard OpenAI 2-chunk SSE tool_calls sequence (header then arguments)
-                                    let head_chunk = json!({
-                                        "id": rid,
-                                        "object": "chat.completion.chunk",
-                                        "created": created,
-                                        "model": model,
-                                        "choices": [{"index": 0, "delta": {"tool_calls": [{
-                                            "index": i,
-                                            "id": tc["id"],
-                                            "type": "function",
-                                            "function": {
-                                                "name": tc["function"]["name"],
-                                                "arguments": "",
-                                            }
-                                        }]}, "finish_reason": Value::Null}],
-                                    });
-                                    let _ = sse_tx.send(Ok(Event::default().data(head_chunk.to_string())));
-                                    let args_chunk = json!({
-                                        "id": rid,
-                                        "object": "chat.completion.chunk",
-                                        "created": created,
-                                        "model": model,
-                                        "choices": [{"index": 0, "delta": {"tool_calls": [{
-                                            "index": i,
-                                            "function": {
-                                                "arguments": tc["function"]["arguments"],
-                                            }
-                                        }]}, "finish_reason": Value::Null}],
-                                    });
-                                    let _ = sse_tx.send(Ok(Event::default().data(args_chunk.to_string())));
-                                }
-                                if finish_reason == "stop" {
-                                    finish_reason = "tool_calls".to_string();
-                                }
+                            if tc_parser.has_tool_calls() && finish_reason == "stop" {
+                                finish_reason = "tool_calls".to_string();
                             }
                         }
                         let mut end = json!({

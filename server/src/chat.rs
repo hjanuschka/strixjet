@@ -448,3 +448,331 @@ pub fn parse_tool_calls(text: &str, tools: Option<&[Value]>) -> (Option<String>,
     let content = if rem.is_empty() { None } else { Some(rem) };
     (content, calls)
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolStreamDelta {
+    Content(String),
+    ToolCallHead {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    ToolCallArgs {
+        index: usize,
+        arguments: String,
+    },
+}
+
+/// Incremental SSE parser for `<tool_call>` blocks.
+///
+/// Emits `ToolCallHead` as soon as the function name tag (`<function=NAME>` or
+/// JSON `"name": "NAME"`) completes — rather than buffering silently until
+/// end-of-stream — and emits `ToolCallArgs` as soon as `</tool_call>` closes
+/// (or on `finish()` for an unclosed trailing tool call).
+#[derive(Default)]
+pub struct ToolCallStreamParser {
+    buf: String,
+    in_tool_call: bool,
+    emitted_header: bool,
+    next_index: usize,
+    emitted_any_tool_call: bool,
+}
+
+impl ToolCallStreamParser {
+    const TC_OPEN: &'static str = "<tool_call>";
+    const TC_CLOSE: &'static str = "</tool_call>";
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn has_tool_calls(&self) -> bool {
+        self.emitted_any_tool_call
+    }
+
+    fn detect_tool_name(inner: &str) -> Option<String> {
+        static XML_NAME_RE: OnceLock<Regex> = OnceLock::new();
+        static JSON_NAME_RE: OnceLock<Regex> = OnceLock::new();
+        let xml_re = XML_NAME_RE.get_or_init(|| Regex::new(r"<function=([^>\s]+)>").unwrap());
+        if let Some(cap) = xml_re.captures(inner) {
+            return Some(cap[1].trim().to_string());
+        }
+        let json_re = JSON_NAME_RE
+            .get_or_init(|| Regex::new(r#"^\s*\{\s*"name"\s*:\s*"([^"\\]+)""#).unwrap());
+        if let Some(cap) = json_re.captures(inner) {
+            return Some(cap[1].trim().to_string());
+        }
+        None
+    }
+
+    fn new_call_id() -> String {
+        let uid = Uuid::new_v4().simple().to_string();
+        format!("call_{}", &uid[..24])
+    }
+
+    fn emit_parsed_calls(&mut self, calls: &[Value], out: &mut Vec<ToolStreamDelta>) {
+        for (k, tc) in calls.iter().enumerate() {
+            let need_head = k > 0 || !self.emitted_header;
+            if need_head {
+                let id = tc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(Self::new_call_id);
+                let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+                out.push(ToolStreamDelta::ToolCallHead {
+                    index: self.next_index,
+                    id,
+                    name,
+                });
+                self.emitted_any_tool_call = true;
+            }
+            let arguments = tc["function"]["arguments"]
+                .as_str()
+                .unwrap_or("{}")
+                .to_string();
+            out.push(ToolStreamDelta::ToolCallArgs {
+                index: self.next_index,
+                arguments,
+            });
+            self.next_index += 1;
+        }
+    }
+
+    pub fn push(&mut self, text: &str, tools: Option<&[Value]>) -> Vec<ToolStreamDelta> {
+        let mut out = Vec::new();
+        self.buf.push_str(text);
+
+        loop {
+            if !self.in_tool_call {
+                if let Some(idx) = self.buf.find(Self::TC_OPEN) {
+                    let prefix = self.buf[..idx].to_string();
+                    self.buf.drain(..idx);
+                    self.in_tool_call = true;
+                    self.emitted_header = false;
+                    if !prefix.is_empty() && !(self.emitted_any_tool_call && prefix.trim().is_empty()) {
+                        out.push(ToolStreamDelta::Content(prefix));
+                    }
+                    continue;
+                }
+                if self.emitted_any_tool_call && self.buf.trim().is_empty() {
+                    break;
+                }
+                let mut hold = 0usize;
+                let max_h = (Self::TC_OPEN.len() - 1).min(self.buf.len());
+                for h in (1..=max_h).rev() {
+                    let start = self.buf.len() - h;
+                    if self.buf.is_char_boundary(start) && Self::TC_OPEN.starts_with(&self.buf[start..]) {
+                        hold = h;
+                        break;
+                    }
+                }
+                let flush_end = self.buf.len() - hold;
+                if flush_end > 0 {
+                    let emit = self.buf[..flush_end].to_string();
+                    self.buf.drain(..flush_end);
+                    out.push(ToolStreamDelta::Content(emit));
+                }
+                break;
+            }
+
+            if !self.emitted_header {
+                let inner = &self.buf[Self::TC_OPEN.len()..];
+                if let Some(name) = Self::detect_tool_name(inner) {
+                    out.push(ToolStreamDelta::ToolCallHead {
+                        index: self.next_index,
+                        id: Self::new_call_id(),
+                        name,
+                    });
+                    self.emitted_header = true;
+                    self.emitted_any_tool_call = true;
+                }
+            }
+
+            if let Some(close_idx) = self.buf.find(Self::TC_CLOSE) {
+                let end = close_idx + Self::TC_CLOSE.len();
+                let block = self.buf[..end].to_string();
+                self.buf.drain(..end);
+                let (_rem, calls) = parse_tool_calls(&block, tools);
+                if !calls.is_empty() {
+                    self.emit_parsed_calls(&calls, &mut out);
+                } else if self.emitted_header {
+                    out.push(ToolStreamDelta::ToolCallArgs {
+                        index: self.next_index,
+                        arguments: "{}".to_string(),
+                    });
+                    self.next_index += 1;
+                } else {
+                    out.push(ToolStreamDelta::Content(block));
+                }
+                self.in_tool_call = false;
+                self.emitted_header = false;
+                continue;
+            }
+
+            break;
+        }
+
+        out
+    }
+
+    pub fn finish(&mut self, tools: Option<&[Value]>) -> Vec<ToolStreamDelta> {
+        let mut out = Vec::new();
+        if self.buf.is_empty() {
+            return out;
+        }
+        let rem_buf = std::mem::take(&mut self.buf);
+        if !self.in_tool_call {
+            if !(self.emitted_any_tool_call && rem_buf.trim().is_empty()) {
+                out.push(ToolStreamDelta::Content(rem_buf));
+            }
+            return out;
+        }
+
+        let (rem_content, calls) = parse_tool_calls(&rem_buf, tools);
+        if !calls.is_empty() {
+            self.emit_parsed_calls(&calls, &mut out);
+        } else if self.emitted_header {
+            out.push(ToolStreamDelta::ToolCallArgs {
+                index: self.next_index,
+                arguments: "{}".to_string(),
+            });
+            self.next_index += 1;
+        } else if let Some(rem) = rem_content {
+            if !rem.is_empty() {
+                out.push(ToolStreamDelta::Content(rem));
+            }
+        }
+        self.in_tool_call = false;
+        self.emitted_header = false;
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_xml_tool_call_header_before_arguments_finish() {
+        let mut parser = ToolCallStreamParser::new();
+        let tokens = [
+            "<tool",
+            "_call>",
+            "\n<function=",
+            "bash",
+            ">",
+            "\n<parameter=command>",
+            "echo hi",
+            "</parameter>",
+            "\n</function>",
+            "\n</tool_call>",
+        ];
+
+        let mut head_step = None;
+        let mut args_step = None;
+        let mut collected = Vec::new();
+        for (step, tok) in tokens.iter().enumerate() {
+            for d in parser.push(tok, None) {
+                match &d {
+                    ToolStreamDelta::ToolCallHead { .. } => head_step = Some(step),
+                    ToolStreamDelta::ToolCallArgs { .. } => args_step = Some(step),
+                    _ => {}
+                }
+                collected.push(d);
+            }
+        }
+        collected.extend(parser.finish(None));
+
+        assert_eq!(head_step, Some(4), "ToolCallHead must emit immediately on `>`");
+        assert_eq!(args_step, Some(9), "ToolCallArgs must emit on `</tool_call>`");
+        assert!(parser.has_tool_calls());
+        assert_eq!(collected.len(), 2);
+        match &collected[0] {
+            ToolStreamDelta::ToolCallHead { index, id, name } => {
+                assert_eq!(*index, 0);
+                assert!(id.starts_with("call_"));
+                assert_eq!(name, "bash");
+            }
+            other => panic!("expected head, got {:?}", other),
+        }
+        assert_eq!(
+            collected[1],
+            ToolStreamDelta::ToolCallArgs {
+                index: 0,
+                arguments: r#"{"command":"echo hi"}"#.to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn streams_multiple_tool_calls_and_prefix_text_without_stray_newlines() {
+        let mut parser = ToolCallStreamParser::new();
+        let schema = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read",
+                "parameters": {
+                    "properties": {
+                        "line": {"type": "integer"}
+                    }
+                }
+            }
+        })];
+        let mut out = Vec::new();
+        for chunk in [
+            "Checking ",
+            "files.<tool_call><function=read><parameter=line>42</parameter></function></tool_call>",
+            "\n",
+            "<tool_call>{\"name\":\"bash\",\"arguments\":{\"cmd\":\"ls\"}}</tool_call>",
+            "\n",
+        ] {
+            out.extend(parser.push(chunk, Some(&schema)));
+        }
+        out.extend(parser.finish(Some(&schema)));
+
+        let contents: String = out
+            .iter()
+            .filter_map(|d| match d {
+                ToolStreamDelta::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(contents, "Checking files.");
+
+        let heads: Vec<(usize, &str)> = out
+            .iter()
+            .filter_map(|d| match d {
+                ToolStreamDelta::ToolCallHead { index, name, .. } => Some((*index, name.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(heads, vec![(0, "read"), (1, "bash")]);
+
+        let args: Vec<(usize, &str)> = out
+            .iter()
+            .filter_map(|d| match d {
+                ToolStreamDelta::ToolCallArgs { index, arguments } => Some((*index, arguments.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(args, vec![(0, r#"{"line":42}"#), (1, r#"{"cmd":"ls"}"#)]);
+    }
+
+    #[test]
+    fn handles_unclosed_tool_call_on_finish_without_duplicate_header() {
+        let mut parser = ToolCallStreamParser::new();
+        let mut out = parser.push("<tool_call><function=bash><parameter=command>ls -la", None);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], ToolStreamDelta::ToolCallHead { index: 0, .. }));
+        out.extend(parser.finish(None));
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[1],
+            ToolStreamDelta::ToolCallArgs {
+                index: 0,
+                arguments: r#"{"command":"ls -la"}"#.to_string(),
+            }
+        );
+    }
+}
