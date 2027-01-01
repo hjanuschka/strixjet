@@ -99,6 +99,9 @@ async fn get_health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "mtp": state.eng.has_mtp && state.cfg.mtp_enabled,
         "mtp_v_draft": state.cfg.mtp_v_draft,
         "pld": format!("{},{}", state.cfg.pld_ngram, state.cfg.pld_chain),
+        "max_tokens_default": state.cfg.max_tokens_default,
+        "think_presence_penalty": state.cfg.think_presence_penalty,
+        "reasoning_effort_default": state.cfg.reasoning_effort,
         "cache": state.eng.cache_report(),
         "uptime_s": unix_now().saturating_sub(state.started_at),
     }))
@@ -263,6 +266,7 @@ fn make_gen_request(
     thinking_enabled: bool,
     thinking_budget: Option<usize>,
     thinking_answer_room: Option<usize>,
+    is_user_anchor: bool,
 ) -> Result<GenRequest, Response> {
     let raw_max = body
         .get("max_completion_tokens")
@@ -348,6 +352,7 @@ fn make_gen_request(
         thinking_budget,
         thinking_enabled,
         thinking_answer_room,
+        is_user_anchor,
     })
 }
 
@@ -379,7 +384,12 @@ async fn post_chat_completions(
         );
     }
 
-    let gen_req = match make_gen_request(ids, &body, &state.cfg, enabled, budget, answer_room) {
+    let is_user_anchor = messages
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(|v| v.as_str())
+        == Some("user");
+    let gen_req = match make_gen_request(ids, &body, &state.cfg, enabled, budget, answer_room, is_user_anchor) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -696,7 +706,7 @@ async fn post_completions(
         _ => return oai_error(StatusCode::BAD_REQUEST, "prompt is required", "invalid_request_error"),
     };
     let ids = state.eng.tokenize(&prompt_str, false);
-    let gen_req = match make_gen_request(ids, &body, &state.cfg, false, None, None) {
+    let gen_req = match make_gen_request(ids, &body, &state.cfg, false, None, None, false) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -817,7 +827,12 @@ async fn post_messages(State(state): State<Arc<AppState>>, Json(body): Json<Valu
     let has_seed_bos = state.eng.tok.token_to_id("<[begin\u{2581}of\u{2581}sentence]>").is_some();
     let prompt_str = render_chat_for_arch(&state.eng.arch, has_seed_bos, &msgs, tools, enabled, raw_effort.as_deref(), true);
     let ids = state.eng.tokenize(&prompt_str, false);
-    let gen_req = match make_gen_request(ids, &body, &state.cfg, enabled, budget, answer_room) {
+    let is_user_anchor = msgs
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(|v| v.as_str())
+        == Some("user");
+    let gen_req = match make_gen_request(ids, &body, &state.cfg, enabled, budget, answer_room, is_user_anchor) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -888,7 +903,12 @@ async fn post_responses(State(state): State<Arc<AppState>>, Json(body): Json<Val
     let has_seed_bos = state.eng.tok.token_to_id("<[begin\u{2581}of\u{2581}sentence]>").is_some();
     let prompt_str = render_chat_for_arch(&state.eng.arch, has_seed_bos, &msgs, tools, enabled, raw_effort.as_deref(), true);
     let ids = state.eng.tokenize(&prompt_str, false);
-    let gen_req = match make_gen_request(ids, &body, &state.cfg, enabled, budget, answer_room) {
+    let is_user_anchor = msgs
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(|v| v.as_str())
+        == Some("user");
+    let gen_req = match make_gen_request(ids, &body, &state.cfg, enabled, budget, answer_room, is_user_anchor) {
         Ok(r) => r,
         Err(resp) => return resp,
     };

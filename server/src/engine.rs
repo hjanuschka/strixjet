@@ -33,6 +33,7 @@ pub struct GenRequest {
     pub thinking_budget: Option<usize>,
     pub thinking_enabled: bool,
     pub thinking_answer_room: Option<usize>,
+    pub is_user_anchor: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +59,7 @@ struct CacheEntry {
     snap_id: i32,
     bytes: u64,
     has_logits: bool,
+    is_anchor: bool,
     last_used: u64,
 }
 
@@ -472,7 +474,7 @@ impl StrixJetEngine {
             st.ffi.set_cancel_ptr(c.as_ptr());
         }
         // Prefill with LRU prefix prompt cache
-        let (arg_id, cached_tokens) = self.prefill_with_cache(st, &req.prompt_ids, need_l_init);
+        let (arg_id, cached_tokens) = self.prefill_with_cache(st, &req.prompt_ids, need_l_init, req.is_user_anchor);
         st.ffi.set_cancel_ptr(std::ptr::null());
         if arg_id < 0 || is_cancelled() {
             return;
@@ -505,8 +507,6 @@ impl StrixJetEngine {
         let mut reasoning_tokens: usize = 0;
         let mut gen_think_count: usize = 0;
         let mut think_toks: Vec<i32> = Vec::with_capacity(512);
-        let mut think_first_ws: Option<bool> = None;
-        let mut think_last_ws: bool = false;
         let mut think_loop_reason: Option<&'static str> = None;
         let mut closed_at: Option<usize> = None;
         let mut closed_by: Option<&'static str> = None;
@@ -652,9 +652,6 @@ impl StrixJetEngine {
                         if need_l { Some(&mut st.logits_buf) } else { None },
                         true,
                     );
-                    if gen_think_count >= 128 && think_first_ws == Some(false) && !think_last_ws {
-                        self.cache_store(st, &all_toks, false);
-                    }
                     let nxt = Self::select_token(
                         a,
                         need_l,
@@ -692,12 +689,6 @@ impl StrixJetEngine {
 
             let delta = dec.push(self, tok_id, in_thinking, track_stop);
             if !delta.is_empty() {
-                if in_thinking {
-                    if think_first_ws.is_none() {
-                        think_first_ws = Some(delta.chars().next().map(|c| c.is_whitespace()).unwrap_or(false));
-                    }
-                    think_last_ws = delta.chars().last().map(|c| c.is_whitespace()).unwrap_or(false);
-                }
                 if !in_thinking && track_stop {
                     let mut hit_stop = false;
                     for stop_s in &req.stop {
@@ -833,16 +824,15 @@ impl StrixJetEngine {
 
             // Advance engine from tok_id: speculative decoding for BOTH greedy AND stochastic sampling!
             let active_think_pp = if in_thinking { eff_think_pp } else { 0.0 };
+            let eff_spec_pp = req.presence_penalty + active_think_pp;
             let need_l = base_need_logits || (matcher.is_some() && !in_thinking);
             let can_spec_greedy =
                 !need_l && ((self.has_mtp && self.cfg.mtp_enabled) || self.cfg.pld_ngram > 0);
-            let no_penalties = req.presence_penalty == 0.0
-                && active_think_pp == 0.0
-                && req.frequency_penalty == 0.0
+            let can_spec_penalties = req.frequency_penalty == 0.0
                 && (req.repetition_penalty - 1.0).abs() <= 1e-6
                 && req.logit_bias.as_ref().map(|m| m.is_empty()).unwrap_or(true);
             let can_spec_sample = req.temperature > 0.0
-                && no_penalties
+                && can_spec_penalties
                 && (matcher.is_none() || in_thinking)
                 && (req.top_k == 0 || req.top_k <= 64)
                 && self.has_mtp
@@ -872,13 +862,15 @@ impl StrixJetEngine {
                         if got == 0 {
                             break;
                         }
-                        let q_s = Self::dist_from_topk64(&d_ids, &d_vals, req);
+                        let q_s = Self::dist_from_topk64(&d_ids, &d_vals, req, eff_spec_pp, &gen_counts, &s_drafts);
                         if q_s.is_empty() {
                             break;
                         }
                         let next_d = Self::sample_dist(&q_s, &mut rng);
                         if self.eos_ids.contains(&next_d)
-                            || (in_thinking && matcher.is_some() && next_d == self.think_end_id)
+                            || (in_thinking
+                                && next_d == self.think_end_id
+                                && (matcher.is_some() || active_think_pp != 0.0))
                         {
                             break;
                         }
@@ -904,6 +896,9 @@ impl StrixJetEngine {
                                     &v_ids[i * 64..(i + 1) * 64],
                                     &v_vals[i * 64..(i + 1) * 64],
                                     req,
+                                    eff_spec_pp,
+                                    &gen_counts,
+                                    &s_drafts[..i],
                                 );
                                 let d = s_drafts[i];
                                 let pd = p_i.iter().find(|&&(id, _)| id == d).map(|&(_, p)| p).unwrap_or(0.0);
@@ -931,6 +926,9 @@ impl StrixJetEngine {
                                     &v_ids[nd * 64..(nd + 1) * 64],
                                     &v_vals[nd * 64..(nd + 1) * 64],
                                     req,
+                                    eff_spec_pp,
+                                    &gen_counts,
+                                    &s_drafts[..nd],
                                 );
                                 let bonus = Self::sample_dist(&p_last, &mut rng);
                                 pending.push(bonus);
@@ -1160,7 +1158,7 @@ impl StrixJetEngine {
         });
     }
 
-    fn cache_store(&self, st: &mut EngineState, key: &[i32], include_logits: bool) {
+    fn cache_store(&self, st: &mut EngineState, key: &[i32], include_logits: bool, is_anchor: bool) {
         if !self.cfg.prompt_cache_enabled || key.len() < 4 {
             return;
         }
@@ -1174,20 +1172,29 @@ impl StrixJetEngine {
             if st.cache[pos].has_logits || !include_logits {
                 st.cache_tick += 1;
                 st.cache[pos].last_used = st.cache_tick;
+                if is_anchor {
+                    st.cache[pos].is_anchor = true;
+                }
                 return;
             }
+            let keep_anchor = st.cache[pos].is_anchor || is_anchor;
             let old = st.cache.remove(pos);
             st.ffi.snapshot_free(old.snap_id);
             st.cache_bytes = st.cache_bytes.saturating_sub(old.bytes);
+            let _ = keep_anchor;
         }
 
         // Replace obsolete strict-prefix parent snapshots of THIS same conversation BEFORE
         // allocating the new snapshot or running LRU eviction so sibling conversations are NEVER
         // evicted when one conversation advances!
+        // IMPORTANT: When storing a rolling tool-loop tip (is_anchor == false), PRESERVE the
+        // conversation's last_user anchor snapshot (is_anchor == true) so if a subsequent user
+        // turn strips prior assistant thinking, we hit ~98% of the prompt instead of 0%!
         let mut i = 0;
         while i < st.cache.len() {
             let e_len = st.cache[i].key.len();
-            if e_len < key.len() && key[..e_len] == st.cache[i].key[..] {
+            let same_conv_parent = e_len < key.len() && key[..e_len] == st.cache[i].key[..];
+            if same_conv_parent && (is_anchor || !st.cache[i].is_anchor) {
                 let old = st.cache.remove(i);
                 st.ffi.snapshot_free(old.snap_id);
                 st.cache_bytes = st.cache_bytes.saturating_sub(old.bytes);
@@ -1243,13 +1250,14 @@ impl StrixJetEngine {
             snap_id,
             bytes: nbytes,
             has_logits: include_logits,
+            is_anchor,
             last_used: tick,
         });
         st.cache_bytes += nbytes;
         st.cache_stores += 1;
     }
 
-    fn prefill_with_cache(&self, st: &mut EngineState, prompt_ids: &[i32], need_logits: bool) -> (i32, usize) {
+    fn prefill_with_cache(&self, st: &mut EngineState, prompt_ids: &[i32], need_logits: bool, is_anchor: bool) -> (i32, usize) {
         st.cache_prompt_tokens_total += prompt_ids.len() as u64;
         if !self.cfg.prompt_cache_enabled || prompt_ids.len() < 4 || st.cache.is_empty() {
             st.ffi.reset();
@@ -1260,7 +1268,7 @@ impl StrixJetEngine {
                 true,
             );
             if arg >= 0 {
-                self.cache_store(st, prompt_ids, need_logits);
+                self.cache_store(st, prompt_ids, need_logits, is_anchor);
             }
             return (arg, 0);
         }
@@ -1270,16 +1278,27 @@ impl StrixJetEngine {
             if !need_logits || st.cache[pos].has_logits {
                 st.cache_tick += 1;
                 st.cache[pos].last_used = st.cache_tick;
+                if is_anchor {
+                    st.cache[pos].is_anchor = true;
+                }
                 let snap_id = st.cache[pos].snap_id;
                 let t0 = Instant::now();
                 let arg = st.ffi.snapshot_restore(
                     snap_id,
                     if need_logits { Some(&mut st.logits_buf) } else { None },
                 );
-                st.cache_restore_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
+                let restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                st.cache_restore_ms_total += restore_ms;
                 st.cache_hits += 1;
                 st.cache_full_hits += 1;
                 st.cache_tokens_saved += prompt_ids.len() as u64;
+                if prompt_ids.len() >= 1024 {
+                    eprintln!(
+                        "[strixjet] cache EXACT HIT prompt={} restore={:.1}ms",
+                        prompt_ids.len(),
+                        restore_ms
+                    );
+                }
                 return (arg, prompt_ids.len());
             }
         }
@@ -1299,10 +1318,22 @@ impl StrixJetEngine {
             st.cache_tick += 1;
             st.cache[idx].last_used = st.cache_tick;
             let snap_id = st.cache[idx].snap_id;
+            let hit_anchor = st.cache[idx].is_anchor;
             let t0 = Instant::now();
             st.ffi.snapshot_restore(snap_id, None);
-            st.cache_restore_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
+            let restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            st.cache_restore_ms_total += restore_ms;
             let suffix = &prompt_ids[best_len..];
+            if prompt_ids.len() >= 1024 {
+                eprintln!(
+                    "[strixjet] cache HIT prompt={} cached={} suffix={} from_anchor={} restore={:.1}ms",
+                    prompt_ids.len(),
+                    best_len,
+                    suffix.len(),
+                    hit_anchor,
+                    restore_ms
+                );
+            }
             let arg = st.ffi.forward(
                 suffix,
                 if need_logits { Some(&mut st.logits_buf) } else { None },
@@ -1311,9 +1342,33 @@ impl StrixJetEngine {
             if arg >= 0 {
                 st.cache_hits += 1;
                 st.cache_tokens_saved += best_len as u64;
-                self.cache_store(st, prompt_ids, need_logits);
+                self.cache_store(st, prompt_ids, need_logits, is_anchor);
             }
             return (arg, best_len);
+        }
+
+        if prompt_ids.len() >= 1024 {
+            let mut best_lcp = 0usize;
+            let mut best_key_len = 0usize;
+            for e in &st.cache {
+                let lim = prompt_ids.len().min(e.key.len());
+                let mut lcp = 0usize;
+                while lcp < lim && prompt_ids[lcp] == e.key[lcp] {
+                    lcp += 1;
+                }
+                if lcp > best_lcp {
+                    best_lcp = lcp;
+                    best_key_len = e.key.len();
+                }
+            }
+            eprintln!(
+                "[strixjet] cache MISS prompt={} best_lcp={}/{} entries={} used={}MB",
+                prompt_ids.len(),
+                best_lcp,
+                best_key_len,
+                st.cache.len(),
+                st.cache_bytes / (1024 * 1024)
+            );
         }
 
         st.ffi.reset();
@@ -1324,7 +1379,7 @@ impl StrixJetEngine {
             true,
         );
         if arg >= 0 {
-            self.cache_store(st, prompt_ids, need_logits);
+            self.cache_store(st, prompt_ids, need_logits, is_anchor);
         }
         (arg, 0)
     }
@@ -1546,36 +1601,52 @@ impl StrixJetEngine {
         probs.last().map(|&(i, _)| i as i32).unwrap_or(arg_id)
     }
 
-    fn dist_from_topk64(ids64: &[i32], vals64: &[f32], req: &GenRequest) -> Vec<(i32, f32)> {
+    fn dist_from_topk64(
+        ids64: &[i32],
+        vals64: &[f32],
+        req: &GenRequest,
+        presence_penalty: f32,
+        gen_counts: &HashMap<i32, usize>,
+        extra_seen: &[i32],
+    ) -> Vec<(i32, f32)> {
         let k = if req.top_k > 0 && req.top_k < 64 {
             req.top_k
         } else {
             64
         };
         let inv_t = 1.0 / req.temperature.max(1e-5);
-        let mut max_v = f32::NEG_INFINITY;
-        let mut n_valid = 0usize;
-        for i in 0..k.min(ids64.len()) {
-            if ids64[i] < 0 || !vals64[i].is_finite() {
+        let lim = ids64.len().min(vals64.len()).min(64);
+        let mut cands: Vec<(i32, f32)> = Vec::with_capacity(lim);
+        for i in 0..lim {
+            let id = ids64[i];
+            let mut v = vals64[i];
+            if id < 0 || !v.is_finite() {
                 break;
             }
-            if vals64[i] > max_v {
-                max_v = vals64[i];
+            if presence_penalty != 0.0
+                && (gen_counts.contains_key(&id) || extra_seen.contains(&id))
+            {
+                v -= presence_penalty;
             }
-            n_valid += 1;
+            cands.push((id, v));
         }
-        if n_valid == 0 {
+        if cands.is_empty() {
             return Vec::new();
         }
-        let mut probs: Vec<(i32, f32)> = Vec::with_capacity(n_valid);
+        if presence_penalty != 0.0 {
+            cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        cands.truncate(k);
+        let max_v = cands[0].1;
+        let mut probs: Vec<(i32, f32)> = Vec::with_capacity(cands.len());
         let mut sum_p = 0.0f32;
-        for i in 0..n_valid {
-            let p = ((vals64[i] - max_v) * inv_t).exp();
-            probs.push((ids64[i], p));
+        for &(id, v) in &cands {
+            let p = ((v - max_v) * inv_t).exp();
+            probs.push((id, p));
             sum_p += p;
         }
         if sum_p <= 0.0 || !sum_p.is_finite() {
-            return vec![(ids64[0], 1.0)];
+            return vec![(cands[0].0, 1.0)];
         }
         for (_, p) in &mut probs {
             *p /= sum_p;
@@ -1728,5 +1799,39 @@ mod tests {
             }
         }
         assert_eq!(StrixJetEngine::detect_thinking_loop(&toks), None);
+    }
+
+    #[test]
+    fn test_dist_from_topk64_speculative_presence_penalty() {
+        let req = GenRequest {
+            prompt_ids: vec![],
+            max_tokens: 128,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 2,
+            min_p: 0.0,
+            seed: None,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            logit_bias: None,
+            stop: vec![],
+            response_format: None,
+            thinking_budget: None,
+            thinking_enabled: true,
+            thinking_answer_room: None,
+            is_user_anchor: false,
+        };
+        let ids = [10, 20, 30];
+        let vals = [5.0f32, 4.6, 4.2];
+        let mut gc = HashMap::new();
+        gc.insert(10, 1); // already generated -> penalized by 1.0 -> 4.0
+        let extra = [20]; // in-flight speculative draft -> penalized by 1.0 -> 3.6
+        let probs = StrixJetEngine::dist_from_topk64(&ids, &vals, &req, 1.0, &gc, &extra);
+        // After -1.0 penalty on 10 and 20: 30=4.2, 10=4.0, 20=3.6 -> top_k=2 picks [30, 10]!
+        assert_eq!(probs.len(), 2);
+        assert_eq!(probs[0].0, 30);
+        assert_eq!(probs[1].0, 10);
+        assert!(probs[0].1 > probs[1].1);
     }
 }

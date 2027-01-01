@@ -139,9 +139,11 @@ impl Config {
         let ctx = env_usize("STRIXJET_CTX", 524288).max(1);
         let kv_pool_positions = env_usize("STRIXJET_KV_POOL_POSITIONS", ctx).max(ctx);
         let max_tokens_cap = env_usize("STRIXJET_MAX_TOKENS_CAP", 65536).max(1);
-        let max_tokens_default = env_str("STRIXJET_MAX_TOKENS_DEFAULT")
-            .or_else(|| env_str("STRIXJET_MAX_TOK"))
-            .and_then(|v| v.parse::<usize>().ok());
+        let max_tokens_default = Some(
+            env_usize("STRIXJET_MAX_TOKENS_DEFAULT", 8192)
+                .max(1)
+                .min(max_tokens_cap),
+        );
 
         let enable_thinking = env_str("STRIXJET_ENABLE_THINKING").map(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let max_thinking_tokens = env_str("STRIXJET_MAX_THINKING_TOKENS").and_then(|v| v.parse().ok());
@@ -183,7 +185,7 @@ impl Config {
             top_k: env_usize("STRIXJET_TOP_K", 20),
             min_p: env_f32("STRIXJET_MIN_P", 0.0),
             presence_penalty: env_f32("STRIXJET_PRESENCE_PENALTY", 0.0),
-            think_presence_penalty: env_f32("STRIXJET_THINK_PRESENCE_PENALTY", 0.0),
+            think_presence_penalty: env_f32("STRIXJET_THINK_PRESENCE_PENALTY", 0.5),
             think_loop_guard: env_bool("STRIXJET_THINK_LOOP_GUARD", true),
             frequency_penalty: env_f32("STRIXJET_FREQUENCY_PENALTY", 0.0),
             repetition_penalty: env_f32("STRIXJET_REPETITION_PENALTY", 1.0),
@@ -201,7 +203,7 @@ impl Config {
             pld_ngram,
             pld_chain,
             prompt_cache_enabled: env_bool("STRIXJET_PROMPT_CACHE", true),
-            prompt_cache_mb: env_usize("STRIXJET_PROMPT_CACHE_MB", 16384).max(128),
+            prompt_cache_mb: env_usize("STRIXJET_PROMPT_CACHE_MB", 24576).max(128),
         })
     }
 }
