@@ -238,10 +238,7 @@ impl StrixJetEngine {
             .encode(closure_text, false)
             .map(|e| e.get_ids().iter().map(|&x| x as i32).collect())
             .unwrap_or_default();
-        let post_think_ids: Vec<i32> = tok
-            .encode("\n\n", false)
-            .map(|e| e.get_ids().iter().map(|&x| x as i32).collect())
-            .unwrap_or_default();
+        let post_think_ids: Vec<i32> = Vec::new();
 
         let strip_special_strs = vec![
             "<|im_end|>".to_string(),
@@ -448,9 +445,15 @@ impl StrixJetEngine {
         st.total_requests += 1;
         st.total_prompt_tokens += prompt_n as u64;
 
+        let eff_think_pp = if req.presence_penalty == 0.0 && req.temperature > 0.0 {
+            self.cfg.think_presence_penalty
+        } else {
+            0.0
+        };
         let mut matcher = self.build_matcher(req.response_format.as_ref());
         let base_need_logits = req.temperature > 0.0
             || req.presence_penalty != 0.0
+            || eff_think_pp != 0.0
             || req.frequency_penalty != 0.0
             || (req.repetition_penalty - 1.0).abs() > 1e-6
             || req.logit_bias.as_ref().map(|m| !m.is_empty()).unwrap_or(false);
@@ -494,6 +497,8 @@ impl StrixJetEngine {
         let mut completion_tokens: usize = 0;
         let mut reasoning_tokens: usize = 0;
         let mut gen_think_count: usize = 0;
+        let mut think_toks: Vec<i32> = Vec::with_capacity(512);
+        let mut think_loop_reason: Option<&'static str> = None;
         let mut closed_at: Option<usize> = None;
         let mut closed_by: Option<&'static str> = None;
         let mut finish_reason = "length".to_string();
@@ -597,6 +602,7 @@ impl StrixJetEngine {
             need_l_init,
             &mut st.logits_buf,
             req,
+            if in_thinking { eff_think_pp } else { 0.0 },
             if in_thinking { None } else { matcher.as_mut() },
             &prompt_set,
             &gen_counts,
@@ -642,6 +648,7 @@ impl StrixJetEngine {
                         need_l,
                         &mut st.logits_buf,
                         req,
+                        0.0,
                         matcher.as_mut(),
                         &prompt_set,
                         &gen_counts,
@@ -661,6 +668,12 @@ impl StrixJetEngine {
             if in_thinking {
                 reasoning_tokens += 1;
                 gen_think_count += 1;
+                if self.cfg.think_loop_guard && self.think_end_id >= 0 {
+                    think_toks.push(tok_id);
+                    if think_loop_reason.is_none() && gen_think_count >= 96 && (gen_think_count & 15) == 0 {
+                        think_loop_reason = Self::detect_thinking_loop(&think_toks);
+                    }
+                }
             } else if let Some(m) = matcher.as_mut() {
                 let _ = m.consume_token(tok_id as u32);
             }
@@ -716,10 +729,25 @@ impl StrixJetEngine {
                 break;
             }
 
-            // Thinking budget / answer-room forced closure
-            if in_thinking && gen_think_count >= think_limit {
+            // Thinking budget / answer-room / thinking-loop forced closure
+            // Only close at the boundary of `pending` (pend_idx >= pending.len()) so tok_id is
+            // guaranteed to be the exact next un-fed token in st.ffi's KV cache!
+            let close_reason = if in_thinking && self.think_end_id >= 0 && pend_idx >= pending.len() {
+                if gen_think_count >= think_limit {
+                    Some(think_limit_reason)
+                } else {
+                    think_loop_reason
+                }
+            } else {
+                None
+            };
+            if let Some(reason) = close_reason {
                 closed_at = Some(gen_think_count);
-                closed_by = Some(think_limit_reason);
+                closed_by = Some(reason);
+                eprintln!(
+                    "[strixjet] closing </think> early: reason={} think_tokens={}",
+                    reason, gen_think_count
+                );
                 pending.clear();
                 pend_idx = 0;
 
@@ -745,6 +773,7 @@ impl StrixJetEngine {
                 completion_tokens += 1;
                 reasoning_tokens += 1;
                 in_thinking = false;
+                dec.strip_leading_nl = true;
                 if completion_tokens >= max_tokens {
                     finish_reason = "length".to_string();
                     break;
@@ -770,6 +799,7 @@ impl StrixJetEngine {
                     need_l,
                     &mut st.logits_buf,
                     req,
+                    0.0,
                     matcher.as_mut(),
                     &prompt_set,
                     &gen_counts,
@@ -784,10 +814,12 @@ impl StrixJetEngine {
             }
 
             // Advance engine from tok_id: speculative decoding for BOTH greedy AND stochastic sampling!
+            let active_think_pp = if in_thinking { eff_think_pp } else { 0.0 };
             let need_l = base_need_logits || (matcher.is_some() && !in_thinking);
             let can_spec_greedy =
                 !need_l && ((self.has_mtp && self.cfg.mtp_enabled) || self.cfg.pld_ngram > 0);
             let no_penalties = req.presence_penalty == 0.0
+                && active_think_pp == 0.0
                 && req.frequency_penalty == 0.0
                 && (req.repetition_penalty - 1.0).abs() <= 1e-6
                 && req.logit_bias.as_ref().map(|m| m.is_empty()).unwrap_or(true);
@@ -1039,6 +1071,7 @@ impl StrixJetEngine {
                 need_l,
                 &mut st.logits_buf,
                 req,
+                active_think_pp,
                 if in_thinking { None } else { matcher.as_mut() },
                 &prompt_set,
                 &gen_counts,
@@ -1248,11 +1281,90 @@ impl StrixJetEngine {
         (arg, 0)
     }
 
+    fn detect_thinking_loop(think_toks: &[i32]) -> Option<&'static str> {
+        let n = think_toks.len();
+        // 1. Exact periodic cycle at tail:
+        //    - L in 16..=160 repeating 3x verbatim
+        //    - L in 4..16 repeating 5x verbatim
+        if n >= 96 {
+            let max_l = 160.min(n / 3);
+            for l in 4..=max_l {
+                let reps = if l >= 16 { 3 } else { 5 };
+                if n < l * reps {
+                    continue;
+                }
+                let start = n - l * reps;
+                let base = &think_toks[start..start + l];
+                let mut all_match = true;
+                for r in 1..reps {
+                    if &think_toks[start + r * l..start + (r + 1) * l] != base {
+                        all_match = false;
+                        break;
+                    }
+                }
+                if all_match {
+                    return Some("thinking_loop_cycle");
+                }
+            }
+        }
+
+        // 2. Paraphrase / hesitation oscillation attractor (e.g. "OK. Let me do it. Alright. Making the calls.")
+        //    Over the last W=320 tokens (prev=160, tail=160), require ALL THREE:
+        //    - >= 85% of tail 4-grams already occurred verbatim in prev
+        //    - <= 35% of 4-grams across the 320-token window are unique
+        //    - <= 3.5% of tail tokens are new (not seen in prev)
+        //    Leaves a wide margin above repetitive boilerplate code (~0.59 seen4, ~0.45 uniq4, ~0.15 new_toks).
+        const W: usize = 320;
+        const T: usize = 160;
+        if n >= W {
+            let win = &think_toks[n - W..];
+            let prev = &win[..W - T];
+            let tail = &win[W - T..];
+
+            let mut prev_toks: HashSet<i32> = HashSet::with_capacity(prev.len());
+            for &id in prev {
+                prev_toks.insert(id);
+            }
+            let new_cnt = tail.iter().filter(|id| !prev_toks.contains(id)).count();
+            if (new_cnt as f32) / (tail.len() as f32) > 0.035 {
+                return None;
+            }
+
+            let mut prev4: HashSet<[i32; 4]> = HashSet::with_capacity(prev.len());
+            for w in prev.windows(4) {
+                prev4.insert([w[0], w[1], w[2], w[3]]);
+            }
+            let mut all4: HashSet<[i32; 4]> = prev4.clone();
+            let mut seen4_cnt = 0usize;
+            let tail_4_total = tail.len().saturating_sub(3).max(1);
+            for w in tail.windows(4) {
+                let k = [w[0], w[1], w[2], w[3]];
+                if prev4.contains(&k) {
+                    seen4_cnt += 1;
+                }
+                all4.insert(k);
+            }
+            // Also include the 3 boundary 4-grams straddling prev/tail in all4
+            for i in (W - T).saturating_sub(3)..(W - T) {
+                if i + 4 <= W {
+                    all4.insert([win[i], win[i + 1], win[i + 2], win[i + 3]]);
+                }
+            }
+            let seen4 = (seen4_cnt as f32) / (tail_4_total as f32);
+            let uniq4 = (all4.len() as f32) / ((W - 3) as f32);
+            if seen4 >= 0.85 && uniq4 <= 0.35 {
+                return Some("thinking_loop");
+            }
+        }
+        None
+    }
+
     fn select_token(
         arg_id: i32,
         need_logits: bool,
         logits: &mut [f32],
         req: &GenRequest,
+        extra_presence_penalty: f32,
         matcher: Option<&mut Matcher>,
         prompt_set: &HashSet<i32>,
         gen_counts: &HashMap<i32, usize>,
@@ -1297,10 +1409,11 @@ impl StrixJetEngine {
             }
         }
 
-        if req.presence_penalty != 0.0 || req.frequency_penalty != 0.0 {
+        let eff_pp = req.presence_penalty + extra_presence_penalty;
+        if eff_pp != 0.0 || req.frequency_penalty != 0.0 {
             for (&tid, &cnt) in gen_counts {
                 if tid >= 0 && (tid as usize) < vlen {
-                    logits[tid as usize] -= req.presence_penalty + req.frequency_penalty * (cnt as f32);
+                    logits[tid as usize] -= eff_pp + req.frequency_penalty * (cnt as f32);
                 }
             }
         }
@@ -1481,5 +1594,66 @@ impl StrixJetEngine {
             }
         }
         res.last().map(|&(id, _)| id).unwrap_or(p[0].0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_thinking_loop_exact_cycle() {
+        let mut toks = Vec::new();
+        for i in 0..80 {
+            toks.push(1000 + i);
+        }
+        assert_eq!(StrixJetEngine::detect_thinking_loop(&toks), None);
+        // Append 3x exact 24-token cycle
+        let pat: Vec<i32> = (10..34).collect();
+        for _ in 0..3 {
+            toks.extend_from_slice(&pat);
+        }
+        assert_eq!(
+            StrixJetEngine::detect_thinking_loop(&toks),
+            Some("thinking_loop_cycle")
+        );
+    }
+
+    #[test]
+    fn test_thinking_loop_paraphrase_oscillation() {
+        // Simulate rotating among 4 short phrases ("OK. Let me do it." / "Alright. Making the calls." ...)
+        let p1 = [1, 2, 3, 4, 5, 6, 7, 8];
+        let p2 = [1, 2, 9, 10, 5, 6, 11, 12];
+        let p3 = [13, 2, 3, 4, 14, 6, 7, 8];
+        let p4 = [1, 2, 15, 16, 17, 6, 11, 12];
+        let seq = [&p1[..], &p2[..], &p3[..], &p4[..]];
+        let mut toks = Vec::new();
+        // Non-periodic permutation order across 45 phrases (360 tokens)
+        let order = [
+            0, 1, 2, 3, 0, 2, 1, 3, 1, 0, 3, 2, 0, 1, 3, 2,
+            2, 0, 1, 3, 0, 3, 1, 2, 1, 2, 0, 3, 3, 1, 0, 2,
+            0, 2, 3, 1, 1, 3, 2, 0, 2, 1, 3, 0, 0,
+        ];
+        for &idx in &order {
+            toks.extend_from_slice(seq[idx]);
+        }
+        assert_eq!(
+            StrixJetEngine::detect_thinking_loop(&toks),
+            Some("thinking_loop")
+        );
+    }
+
+    #[test]
+    fn test_thinking_loop_no_false_positive_on_boilerplate_code() {
+        // Simulate 6 repetitive test cases that each share 40 tokens of boilerplate + 25 unique tokens
+        let boiler: Vec<i32> = (100..140).collect();
+        let mut toks = Vec::new();
+        for case_id in 0..8 {
+            toks.extend_from_slice(&boiler);
+            for j in 0..25 {
+                toks.push(2000 + case_id * 100 + j);
+            }
+        }
+        assert_eq!(StrixJetEngine::detect_thinking_loop(&toks), None);
     }
 }
