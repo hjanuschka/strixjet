@@ -564,10 +564,21 @@ static std::string ensure_strix_cache(const std::string& input_path, std::string
     char hex[32];
     std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(fnv1a64(sig.str())));
     std::string cache_file = cache_dir + "/" + hex + ".strix";
-    std::string cache_tok  = cache_dir + "/" + hex + ".tokenizer.json";
+    std::string cache_tok  = cache_dir + "/" + hex + ".tokenizer.v2.json";
 
     if (fs::exists(cache_file)) {
         std::fprintf(stderr, "[strixjet] using cached SJX1 checkpoint: %s\n", cache_file.c_str());
+        if (!fs::exists(cache_tok) && is_gguf_input) {
+            GgufModel gm;
+            gm.open(input_path);
+            if (!gm.vocab_tokens.empty()) {
+                gm.write_hf_tokenizer_json(cache_tok);
+                std::fprintf(stderr, "[strixjet] refreshed GGUF embedded tokenizer (%zu tokens, pre=%s) -> %s\n",
+                             gm.vocab_tokens.size(),
+                             gm.tokenizer_pre.empty() ? "default" : gm.tokenizer_pre.c_str(),
+                             cache_tok.c_str());
+            }
+        }
         if (fs::exists(cache_tok)) out_tok_path = cache_tok;
         return cache_file;
     }

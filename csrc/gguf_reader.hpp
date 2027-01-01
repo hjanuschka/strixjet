@@ -271,6 +271,7 @@ class GgufModel {
                 }
             }
             if (kv_str.count("tokenizer.ggml.model")) tokenizer_model = kv_str["tokenizer.ggml.model"];
+            if (kv_str.count("tokenizer.ggml.pre")) tokenizer_pre = kv_str["tokenizer.ggml.pre"];
             if (kv_str.count("tokenizer.chat_template")) chat_template = kv_str["tokenizer.chat_template"];
         }
 
@@ -312,6 +313,7 @@ public:
     std::vector<int32_t> vocab_token_types;
     std::vector<std::string> vocab_merges;
     std::string tokenizer_model;
+    std::string tokenizer_pre;
     std::string chat_template;
 
     ~GgufModel() { close(); }
@@ -384,7 +386,8 @@ public:
     // Synthesize a standard HuggingFace ByteLevel BPE tokenizer.json directly from GGUF embedded vocab/merges!
     void write_hf_tokenizer_json(const std::string& out_path) const {
         if (vocab_tokens.empty()) return;
-        std::ofstream f(out_path, std::ios::binary);
+        std::string tmp_path = out_path + ".tmp";
+        std::ofstream f(tmp_path, std::ios::binary);
         f << "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[";
         bool first_added = true;
         for (size_t i = 0; i < vocab_tokens.size(); ++i) {
@@ -397,9 +400,36 @@ public:
                   << (tt == 3 ? "true" : "false") << "}";
             }
         }
-        f << "],\"normalizer\":null,"
-          << "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":true,\"use_regex\":true},"
-          << "\"post_processor\":null,"
+        bool is_qwen_pre = (tokenizer_pre == "qwen4" || tokenizer_pre == "qwen35" ||
+                            tokenizer_pre == "qwen2" || tokenizer_pre == "qwen3" ||
+                            config.arch == "qwen4exp" || config.arch == "qwen35" ||
+                            config.arch == "qwen2" || config.arch == "qwen3" ||
+                            config.arch == "qwen3moe");
+        bool is_llama3_pre = (tokenizer_pre == "llama-bpe" || tokenizer_pre == "llama3");
+
+        if (is_qwen_pre) {
+            static const char* kQwenSplitRegex =
+                R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+            f << "],\"normalizer\":{\"type\":\"NFC\"},"
+              << "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":["
+              << "{\"type\":\"Split\",\"pattern\":{\"Regex\":" << json_escape(kQwenSplitRegex)
+              << "},\"behavior\":\"Isolated\",\"invert\":false},"
+              << "{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":true,\"use_regex\":false}"
+              << "]},";
+        } else if (is_llama3_pre) {
+            static const char* kLlama3SplitRegex =
+                R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+            f << "],\"normalizer\":null,"
+              << "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":["
+              << "{\"type\":\"Split\",\"pattern\":{\"Regex\":" << json_escape(kLlama3SplitRegex)
+              << "},\"behavior\":\"Isolated\",\"invert\":false},"
+              << "{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":true,\"use_regex\":false}"
+              << "]},";
+        } else {
+            f << "],\"normalizer\":null,"
+              << "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":true,\"use_regex\":true},";
+        }
+        f << "\"post_processor\":null,"
           << "\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":true,\"trim_offsets\":true,\"use_regex\":true},"
           << "\"model\":{\"type\":\"BPE\",\"dropout\":null,\"unk_token\":null,\"continuing_subword_prefix\":null,"
           << "\"end_of_word_suffix\":null,\"fuse_unk\":false,\"byte_fallback\":false,\"ignore_merges\":false,\"vocab\":{";
@@ -413,6 +443,9 @@ public:
             f << json_escape(vocab_merges[i]);
         }
         f << "]}}";
+        f.flush();
+        f.close();
+        std::filesystem::rename(tmp_path, out_path);
     }
 };
 
