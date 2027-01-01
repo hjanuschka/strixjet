@@ -26,6 +26,7 @@ type FnSnapshotFree = unsafe extern "C" fn(*mut c_void, c_int);
 type FnSnapshotBytesArg = unsafe extern "C" fn(*mut c_void, c_int) -> u64;
 type FnCStr = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type FnEosIds = unsafe extern "C" fn(*mut c_void, *mut i32, c_int) -> c_int;
+type FnSetCancelPtr = unsafe extern "C" fn(*mut c_void, *const i32);
 
 pub struct HipEngineFfi {
     _lib: Library,
@@ -43,6 +44,7 @@ pub struct HipEngineFfi {
     fn_snapshot_restore: FnSnapshotRestore,
     fn_snapshot_free: FnSnapshotFree,
     fn_snapshot_bytes: FnSnapshotBytesArg,
+    fn_set_cancel_ptr: Option<FnSetCancelPtr>,
     pub vocab_size: usize,
     pub has_mtp: bool,
     pub arch: String,
@@ -112,6 +114,8 @@ impl HipEngineFfi {
             let fn_tok_path: Option<FnCStr> = lib.get::<FnCStr>(b"sj_engine_tokenizer_path\0").ok().map(|s| *s);
             let fn_arch: Option<FnCStr> = lib.get::<FnCStr>(b"sj_engine_arch\0").ok().map(|s| *s);
             let fn_eos: Option<FnEosIds> = lib.get::<FnEosIds>(b"sj_engine_eos_ids\0").ok().map(|s| *s);
+            let fn_set_cancel_ptr: Option<FnSetCancelPtr> =
+                lib.get::<FnSetCancelPtr>(b"sj_engine_set_cancel_ptr\0").ok().map(|s| *s);
 
             let c_ckpt = CString::new(ckpt)?;
             let c_ngram = CString::new(ngram)?;
@@ -156,6 +160,7 @@ impl HipEngineFfi {
                 fn_snapshot_restore,
                 fn_snapshot_free,
                 fn_snapshot_bytes,
+                fn_set_cancel_ptr,
                 vocab_size,
                 has_mtp,
                 arch,
@@ -168,6 +173,13 @@ impl HipEngineFfi {
     #[inline]
     pub fn reset(&mut self) {
         unsafe { (self.fn_reset)(self.handle) }
+    }
+
+    #[inline]
+    pub fn set_cancel_ptr(&mut self, ptr: *const i32) {
+        if let Some(f) = self.fn_set_cancel_ptr {
+            unsafe { f(self.handle, ptr) }
+        }
     }
 
     #[inline]

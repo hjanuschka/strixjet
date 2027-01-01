@@ -2450,7 +2450,119 @@ __global__ void k_qsa_score_blocks(
     }
 }
 
-// Step 2: Select top-K (512) blocks per token using parallel histogram threshold + exact pick
+// Step 1b: Wave32 FP16 WMMA Tiled QSA Block Scorer for Prefill (T >= 16)!
+// Scores 32 queries x 64 pooled blocks per threadblock (64x less DRAM traffic, 2048x fewer blocks!).
+// Grid: ((max_pool + 63) / 64, (T + 31) / 32), Block: 256 (8 waves = 2 query x 4 block tiles)
+__global__ void k_qsa_score_blocks_wmma(
+    const uint16_t* __restrict__ idx_q,        // (T, 4, 128) bf16
+    const uint16_t* __restrict__ k_pool_cache, // (max_ctx / 4, 128) bf16
+    float* __restrict__ scores,                // (T, max_pool) f32
+    int T, int max_pool, int pos_offset)
+{
+    int b0 = blockIdx.x * 64;
+    int t0 = blockIdx.y * 32;
+    int tid = threadIdx.x;
+    int max_vis = (pos_offset + min(T, t0 + 32)) >> 2;
+    if (b0 >= max_vis) {
+        for (int idx = tid; idx < 32 * 64; idx += 256) {
+            int tm = idx >> 6;
+            int bm = idx & 63;
+            int tg = t0 + tm;
+            int bg = b0 + bm;
+            if (tg < T && bg < max_pool) {
+                scores[static_cast<int64_t>(tg) * max_pool + bg] = -1e30f;
+            }
+        }
+        return;
+    }
+
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int wm = wid >> 2; // 0..1 (32 queries)
+    int wn = wid & 3;  // 0..3 (64 blocks)
+    int r = lane & 15;
+    int half = lane >> 4;
+
+    __shared__ __half s_k[64][132];
+    __shared__ __half s_q[32][132];
+
+    // Load 64 pooled keys x 128 dims ONCE for all 4 indexer heads & 32 queries
+    for (int idx = tid; idx < 64 * 32; idx += 256) {
+        int bm = idx >> 5;
+        int d4 = (idx & 31) << 2;
+        int bg = b0 + bm;
+        if (bg < max_pool && bg < max_vis) {
+            uint2 kv = *reinterpret_cast<const uint2*>(k_pool_cache + static_cast<int64_t>(bg) * 128 + d4);
+            s_k[bm][d4 + 0] = __float2half(bf16_to_f32(kv.x & 0xFFFFu));
+            s_k[bm][d4 + 1] = __float2half(bf16_to_f32(kv.x >> 16));
+            s_k[bm][d4 + 2] = __float2half(bf16_to_f32(kv.y & 0xFFFFu));
+            s_k[bm][d4 + 3] = __float2half(bf16_to_f32(kv.y >> 16));
+        } else {
+            s_k[bm][d4 + 0] = __float2half(0.0f);
+            s_k[bm][d4 + 1] = __float2half(0.0f);
+            s_k[bm][d4 + 2] = __float2half(0.0f);
+            s_k[bm][d4 + 3] = __float2half(0.0f);
+        }
+    }
+
+    constexpr float INV_SQRT128 = 0.08838834764831845f;
+    float tot[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int h = 0; h < 4; ++h) {
+        for (int idx = tid; idx < 32 * 32; idx += 256) {
+            int tm = idx >> 5;
+            int d4 = (idx & 31) << 2;
+            int tg = t0 + tm;
+            if (tg < T) {
+                uint2 qv = *reinterpret_cast<const uint2*>(idx_q + static_cast<int64_t>(tg) * 512 + h * 128 + d4);
+                s_q[tm][d4 + 0] = __float2half(bf16_to_f32(qv.x & 0xFFFFu));
+                s_q[tm][d4 + 1] = __float2half(bf16_to_f32(qv.x >> 16));
+                s_q[tm][d4 + 2] = __float2half(bf16_to_f32(qv.y & 0xFFFFu));
+                s_q[tm][d4 + 3] = __float2half(bf16_to_f32(qv.y >> 16));
+            } else {
+                s_q[tm][d4 + 0] = __float2half(0.0f);
+                s_q[tm][d4 + 1] = __float2half(0.0f);
+                s_q[tm][d4 + 2] = __float2half(0.0f);
+                s_q[tm][d4 + 3] = __float2half(0.0f);
+            }
+        }
+        __syncthreads();
+
+        f32x8_t Ch = {0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll
+        for (int k0 = 0; k0 < 128; k0 += 16) {
+            f16x16_t bfrag = *reinterpret_cast<const f16x16_t*>(&s_k[wn * 16 + r][k0]);
+            f16x16_t afrag = *reinterpret_cast<const f16x16_t*>(&s_q[wm * 16 + r][k0]);
+            Ch = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(bfrag, afrag, Ch);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (Ch[i] > 0.0f) tot[i] += Ch[i] * INV_SQRT128;
+        }
+        __syncthreads();
+    }
+
+    // Reuse s_k (16.8 KB) as 32x64 float transpose staging (8 KB) for 100% coalesced writes!
+    float* s_out = reinterpret_cast<float*>(s_k);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        s_out[(wm * 16 + r) * 64 + (wn * 16 + 2 * i + half)] = tot[i];
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < 32 * 64; idx += 256) {
+        int tm = idx >> 6;
+        int bm = idx & 63;
+        int tg = t0 + tm;
+        int bg = b0 + bm;
+        if (tg < T && bg < max_pool) {
+            int n_vis = (pos_offset + tg + 1) >> 2;
+            scores[static_cast<int64_t>(tg) * max_pool + bg] = (bg < n_vis) ? s_out[idx] : -1e30f;
+        }
+    }
+}
+
+// Step 2: Select top-K (512) blocks per token using 3-pass 256-bin coarse histogram (5.7x fewer DRAM passes!)
 // Grid: (T), Block: 256
 __global__ void k_qsa_topk_blocks(
     const float* __restrict__ scores, // (T, max_pool)
@@ -2470,7 +2582,7 @@ __global__ void k_qsa_topk_blocks(
         return;
     }
 
-    // Find min/max score over [0..n_vis)
+    // Pass 1: find min/max score over [0..n_vis)
     float lmin = 1e30f, lmax = -1e30f;
     for (int i = tid; i < n_vis; i += 256) {
         float v = sr[i];
@@ -2481,9 +2593,11 @@ __global__ void k_qsa_topk_blocks(
         lmin = fminf(lmin, __shfl_xor(lmin, off, 32));
         lmax = fmaxf(lmax, __shfl_xor(lmax, off, 32));
     }
-    __shared__ float smin[8], smax[8], thresh;
-    __shared__ int cnt;
+    __shared__ float smin[8], smax[8];
+    __shared__ int hist[256];
+    __shared__ int cut_bin, cnt;
     if ((tid & 31) == 0) { smin[tid >> 5] = lmin; smax[tid >> 5] = lmax; }
+    hist[tid] = 0;
     __syncthreads();
     if (tid == 0) {
         float gmin = 1e30f, gmax = -1e30f;
@@ -2492,29 +2606,39 @@ __global__ void k_qsa_topk_blocks(
     }
     __syncthreads();
 
-    // 14-step binary search on threshold so count(s > mid) ~= K_sel
-    float lo = smin[0], hi = smax[0];
-    for (int iter = 0; iter < 14; ++iter) {
-        float mid = 0.5f * (lo + hi);
-        int c = 0;
-        for (int i = tid; i < n_vis; i += 256) {
-            if (sr[i] > mid) ++c;
-        }
-        for (int off = 16; off > 0; off >>= 1) c += __shfl_xor(c, off, 32);
-        __shared__ int sc[8];
-        if ((tid & 31) == 0) sc[tid >> 5] = c;
-        __syncthreads();
-        int tot = sc[0] + sc[1] + sc[2] + sc[3] + sc[4] + sc[5] + sc[6] + sc[7];
-        if (tot > K_sel) lo = mid; else hi = mid;
-        __syncthreads();
+    float gmin = smin[0], gmax = smax[0];
+    if (gmax <= gmin + 1e-12f) {
+        for (int i = tid; i < K_sel; i += 256) out[i] = i;
+        return;
     }
-    if (tid == 0) { thresh = hi; cnt = 0; }
+
+    // Pass 2: 256-bin histogram in LDS
+    float scale = 255.0f / (gmax - gmin);
+    for (int i = tid; i < n_vis; i += 256) {
+        int b = static_cast<int>((sr[i] - gmin) * scale);
+        b = (b < 0) ? 0 : ((b > 255) ? 255 : b);
+        atomicAdd(&hist[b], 1);
+    }
     __syncthreads();
 
-    // Collect strictly > thresh first, then == thresh up to K_sel
-    float th = thresh;
+    if (tid == 0) {
+        int acc = 0;
+        int cb = 0;
+        for (int b = 255; b >= 0; --b) {
+            acc += hist[b];
+            if (acc >= K_sel) { cb = b; break; }
+        }
+        cut_bin = cb;
+        cnt = 0;
+    }
+    __syncthreads();
+
+    // Pass 3: collect strictly > cut_bin first, then == cut_bin up to K_sel
+    int cb = cut_bin;
     for (int i = tid; i < n_vis; i += 256) {
-        if (sr[i] > th) {
+        int b = static_cast<int>((sr[i] - gmin) * scale);
+        b = (b < 0) ? 0 : ((b > 255) ? 255 : b);
+        if (b > cb) {
             int pos = atomicAdd(&cnt, 1);
             if (pos < K_sel) out[pos] = i;
         }
@@ -2522,7 +2646,9 @@ __global__ void k_qsa_topk_blocks(
     __syncthreads();
     for (int i = tid; i < n_vis; i += 256) {
         if (cnt >= K_sel) break;
-        if (sr[i] >= lo && sr[i] <= th) {
+        int b = static_cast<int>((sr[i] - gmin) * scale);
+        b = (b < 0) ? 0 : ((b > 255) ? 255 : b);
+        if (b == cb) {
             int pos = atomicAdd(&cnt, 1);
             if (pos < K_sel) out[pos] = i;
         }
@@ -2620,6 +2746,131 @@ __global__ void k_gqa_attn_qsa(
         int64_t out_off = (static_cast<int64_t>(t) * n_heads + h) * D + tid;
         if (g) res *= sigmoid_f32(bf16_to_f32(g[out_off]));
         out[out_off] = f32_to_bf16(res);
+    }
+}
+
+// Step 3b: Grouped 8-Head QSA Attention for Prefill (T >= 16, group == 8, D == 256)!
+// All 8 Q-heads sharing 1 KV head run in the same threadblock (8 waves = 8 Q-heads),
+// loading each K & V block ONCE into LDS -> 8x LESS DRAM traffic!
+// Grid: (n_kv_heads, T), Block: 256 (8 waves)
+__global__ void k_gqa_attn_qsa_grouped8(
+    const uint16_t* __restrict__ q,          // (T, n_heads, 256)
+    const uint16_t* __restrict__ g,          // (T, n_heads, 256)
+    const uint16_t* __restrict__ k_cache,    // (max_ctx, n_kv_heads, 256)
+    const uint16_t* __restrict__ v_cache,    // (max_ctx, n_kv_heads, 256)
+    const int32_t* __restrict__ top_blocks,  // (T, K_sel)
+    uint16_t* __restrict__ out,              // (T, n_heads, 256)
+    int T, int n_heads, int n_kv_heads, int K_sel,
+    int pos_offset)
+{
+    int kvh = blockIdx.x;
+    int t = blockIdx.y;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int h = kvh * 8 + wid;
+
+    int q_pos = pos_offset + t;
+    int tail_beg = (q_pos + 1) & ~3;
+    int tail_len = (q_pos + 1) - tail_beg;
+
+    const uint16_t* q_row = q + (static_cast<int64_t>(t) * n_heads + h) * 256;
+    float q_reg[8];
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        q_reg[e] = bf16_to_f32(q_row[e * 32 + lane]);
+    }
+
+    constexpr float SCALE = 0.0625f; // 1 / sqrt(256)
+    float o_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+
+    __shared__ uint16_t s_k[16][256];
+    __shared__ uint16_t s_v[16][256];
+    __shared__ int s_pos[16];
+
+    const int32_t* tb = top_blocks + static_cast<int64_t>(t) * K_sel;
+    for (int i0 = 0; i0 < K_sel; i0 += 4) {
+        if (tid < 16) {
+            int bi = i0 + (tid >> 2);
+            int b = (bi < K_sel) ? tb[bi] : -1;
+            s_pos[tid] = (b >= 0) ? (b * 4 + (tid & 3)) : -1;
+        }
+        __syncthreads();
+
+        // 256 threads cooperatively load 16 KV positions x 256 bf16 (64 uint2s per pos = 1024 uint2s -> 4/thread)
+        for (int c = tid; c < 16 * 64; c += 256) {
+            int p = c >> 6;
+            int kp = s_pos[p];
+            if (kp >= 0) {
+                int d4 = (c & 63) << 2;
+                int64_t kv_off = (static_cast<int64_t>(kp) * n_kv_heads + kvh) * 256 + d4;
+                *reinterpret_cast<uint2*>(&s_k[p][d4]) = *reinterpret_cast<const uint2*>(k_cache + kv_off);
+                *reinterpret_cast<uint2*>(&s_v[p][d4]) = *reinterpret_cast<const uint2*>(v_cache + kv_off);
+            }
+        }
+        __syncthreads();
+
+        for (int p = 0; p < 16; ++p) {
+            if (s_pos[p] < 0) continue;
+            float dot = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                dot = fmaf(q_reg[e], bf16_to_f32(s_k[p][e * 32 + lane]), dot);
+            }
+            dot = warp_sum32(dot) * SCALE;
+            float new_m = fmaxf(m_val, dot);
+            float alpha = expf(m_val - new_m);
+            float prob = expf(dot - new_m);
+            l_val = l_val * alpha + prob;
+            m_val = new_m;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                o_acc[e] = fmaf(prob, bf16_to_f32(s_v[p][e * 32 + lane]), o_acc[e] * alpha);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Incomplete tail (0..3 positions)
+    if (tail_len > 0) {
+        for (int c = tid; c < tail_len * 64; c += 256) {
+            int p = c >> 6;
+            int kp = tail_beg + p;
+            int d4 = (c & 63) << 2;
+            int64_t kv_off = (static_cast<int64_t>(kp) * n_kv_heads + kvh) * 256 + d4;
+            *reinterpret_cast<uint2*>(&s_k[p][d4]) = *reinterpret_cast<const uint2*>(k_cache + kv_off);
+            *reinterpret_cast<uint2*>(&s_v[p][d4]) = *reinterpret_cast<const uint2*>(v_cache + kv_off);
+        }
+        __syncthreads();
+        for (int p = 0; p < tail_len; ++p) {
+            float dot = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                dot = fmaf(q_reg[e], bf16_to_f32(s_k[p][e * 32 + lane]), dot);
+            }
+            dot = warp_sum32(dot) * SCALE;
+            float new_m = fmaxf(m_val, dot);
+            float alpha = expf(m_val - new_m);
+            float prob = expf(dot - new_m);
+            l_val = l_val * alpha + prob;
+            m_val = new_m;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                o_acc[e] = fmaf(prob, bf16_to_f32(s_v[p][e * 32 + lane]), o_acc[e] * alpha);
+            }
+        }
+    }
+
+    float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+    int64_t out_base = (static_cast<int64_t>(t) * n_heads + h) * 256;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        int d = e * 32 + lane;
+        float res = o_acc[e] * inv_l;
+        if (g) res *= sigmoid_f32(bf16_to_f32(g[out_base + d]));
+        out[out_base + d] = f32_to_bf16(res);
     }
 }
 

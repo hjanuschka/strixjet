@@ -8,7 +8,8 @@ use rand::{Rng, SeedableRng};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc::UnboundedSender;
@@ -422,8 +423,26 @@ impl StrixJetEngine {
     }
 
     pub fn generate(&self, req: &GenRequest, tx: &UnboundedSender<GenEvent>) {
+        self.generate_cancellable(req, tx, None);
+    }
+
+    pub fn generate_cancellable(
+        &self,
+        req: &GenRequest,
+        tx: &UnboundedSender<GenEvent>,
+        cancel: Option<&Arc<AtomicI32>>,
+    ) {
+        let is_cancelled = || -> bool {
+            tx.is_closed() || cancel.map(|c| c.load(Ordering::Relaxed) != 0).unwrap_or(false)
+        };
+        if is_cancelled() {
+            return;
+        }
         let mut st_guard = self.state.lock().unwrap();
         let st = &mut *st_guard;
+        if is_cancelled() {
+            return;
+        }
         let t_start = Instant::now();
         let prompt_n = req.prompt_ids.len();
         st.total_requests += 1;
@@ -439,8 +458,15 @@ impl StrixJetEngine {
         let mut in_thinking = req.thinking_enabled;
         let need_l_init = base_need_logits || (matcher.is_some() && !in_thinking);
 
+        if let Some(c) = cancel {
+            st.ffi.set_cancel_ptr(c.as_ptr());
+        }
         // Prefill with LRU prefix prompt cache
         let (arg_id, cached_tokens) = self.prefill_with_cache(st, &req.prompt_ids, need_l_init);
+        st.ffi.set_cancel_ptr(std::ptr::null());
+        if arg_id < 0 || is_cancelled() {
+            return;
+        }
         let t_prefill = Instant::now();
 
         let max_tokens = req.max_tokens.min(self.cfg.max_tokens_cap).max(1);
@@ -570,6 +596,9 @@ impl StrixJetEngine {
         let mut pend_idx: usize = 0;
 
         while completion_tokens < max_tokens && pend_idx < pending.len() {
+            if is_cancelled() {
+                return;
+            }
             let tok_id = pending[pend_idx];
             pend_idx += 1;
             all_toks.push(tok_id);
@@ -1137,7 +1166,9 @@ impl StrixJetEngine {
                 if need_logits { Some(&mut st.logits_buf) } else { None },
                 true,
             );
-            self.cache_store(st, prompt_ids, need_logits);
+            if arg >= 0 {
+                self.cache_store(st, prompt_ids, need_logits);
+            }
             return (arg, 0);
         }
 
@@ -1184,9 +1215,11 @@ impl StrixJetEngine {
                 if need_logits { Some(&mut st.logits_buf) } else { None },
                 true,
             );
-            st.cache_hits += 1;
-            st.cache_tokens_saved += best_len as u64;
-            self.cache_store(st, prompt_ids, need_logits);
+            if arg >= 0 {
+                st.cache_hits += 1;
+                st.cache_tokens_saved += best_len as u64;
+                self.cache_store(st, prompt_ids, need_logits);
+            }
             return (arg, best_len);
         }
 
@@ -1197,7 +1230,9 @@ impl StrixJetEngine {
             if need_logits { Some(&mut st.logits_buf) } else { None },
             true,
         );
-        self.cache_store(st, prompt_ids, need_logits);
+        if arg >= 0 {
+            self.cache_store(st, prompt_ids, need_logits);
+        }
         (arg, 0)
     }
 

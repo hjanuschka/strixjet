@@ -869,6 +869,7 @@ public:
 
     hipGraphExec_t graph_exec[MAX_VERIFY + 1] = {};
     bool use_graphs = true;
+    const int32_t* cancel_ptr = nullptr;
 
     int next_snap_id = 1;
     std::unordered_map<int, StateSnapshot> snapshots;
@@ -1543,13 +1544,24 @@ public:
                                    d_idx_q_raw, L.idx_q_norm, d_idx_q, nullptr,
                                    T, idx_nh, idx_d, cfg.rope_dim, cfg.rope_theta,
                                    cfg.rms_norm_eps, 0, 0, 0, pos_offset, pos_ptr);
-                hipLaunchKernelGGL(k_qsa_score_blocks, dim3(max_pool, T), dim3(idx_d), 0, stream,
-                                   d_idx_q, k_pool, d_qsa_scores, T, max_pool, pos_offset, pos_ptr);
+                if (T >= 16 && pos_ptr == nullptr) {
+                    hipLaunchKernelGGL(k_qsa_score_blocks_wmma, dim3((max_pool + 63) / 64, (T + 31) / 32), dim3(256), 0, stream,
+                                       d_idx_q, k_pool, d_qsa_scores, T, max_pool, pos_offset);
+                } else {
+                    hipLaunchKernelGGL(k_qsa_score_blocks, dim3(max_pool, T), dim3(idx_d), 0, stream,
+                                       d_idx_q, k_pool, d_qsa_scores, T, max_pool, pos_offset, pos_ptr);
+                }
                 hipLaunchKernelGGL(k_qsa_topk_blocks, dim3(T), dim3(256), 0, stream,
                                    d_qsa_scores, d_qsa_top_blocks, T, max_pool, QSA_K_SEL, pos_offset, pos_ptr);
-                hipLaunchKernelGGL(k_gqa_attn_qsa, dim3(cfg.n_heads, T), dim3(256), 0, stream,
-                                   d_q, d_g, kc, vc, d_qsa_top_blocks, d_attn_out,
-                                   T, cfg.n_heads, cfg.n_kv_heads, D, QSA_K_SEL, pos_offset, pos_ptr);
+                if (T >= 16 && pos_ptr == nullptr && (cfg.n_heads / cfg.n_kv_heads) == 8 && D == 256) {
+                    hipLaunchKernelGGL(k_gqa_attn_qsa_grouped8, dim3(cfg.n_kv_heads, T), dim3(256), 0, stream,
+                                       d_q, d_g, kc, vc, d_qsa_top_blocks, d_attn_out,
+                                       T, cfg.n_heads, cfg.n_kv_heads, QSA_K_SEL, pos_offset);
+                } else {
+                    hipLaunchKernelGGL(k_gqa_attn_qsa, dim3(cfg.n_heads, T), dim3(256), 0, stream,
+                                       d_q, d_g, kc, vc, d_qsa_top_blocks, d_attn_out,
+                                       T, cfg.n_heads, cfg.n_kv_heads, D, QSA_K_SEL, pos_offset, pos_ptr);
+                }
             } else {
                 hipLaunchKernelGGL(k_gqa_attn_generic, dim3(cfg.n_heads, T), dim3(256), 0, stream,
                                    d_q, d_g, kc, vc, d_attn_out,
@@ -2078,8 +2090,17 @@ public:
 
         // Chunked prefill (T > 1)
         int done = 0;
+        auto t_pf0 = std::chrono::steady_clock::now();
+        auto t_last_log = t_pf0;
         while (done < T) {
-            int c = std::min(MAX_CHUNK, T - done);
+            if (cancel_ptr && __atomic_load_n(cancel_ptr, __ATOMIC_RELAXED) != 0) {
+                std::fprintf(stderr, "[strixjet] prefill cancelled at %d/%d\n", done, T);
+                (void)hipStreamSynchronize(stream);
+                reset();
+                return -2;
+            }
+            int chunk_lim = (is_qwen4 && (cur_pos + T - done) > 8192) ? 1024 : MAX_CHUNK;
+            int c = std::min(chunk_lim, T - done);
             if (is_qwen4 && mtp.present && populate_mtp) {
                 if (cur_pos == 0 && mtp_pos == 0) {
                     HIP_CHECK(hipMemsetAsync(d_mtp_h_trunk, 0, static_cast<size_t>(hc_dim) * sizeof(uint16_t), stream));
@@ -2116,6 +2137,16 @@ public:
             advance_prev_tok(ids + done, c);
             cur_pos += c;
             done += c;
+            if (T > 4096) {
+                auto now = std::chrono::steady_clock::now();
+                double since = std::chrono::duration<double>(now - t_last_log).count();
+                if (since >= 3.0 || done == T) {
+                    double elapsed = std::chrono::duration<double>(now - t_pf0).count();
+                    std::fprintf(stderr, "[strixjet] prefill %d/%d (%.1f%%, %.0f tok/s, %.1fs)\n",
+                                 done, T, 100.0 * done / T, elapsed > 0.0 ? (done / elapsed) : 0.0, elapsed);
+                    t_last_log = now;
+                }
+            }
         }
         HIP_CHECK(hipMemcpyAsync(h_argmax, d_argmax, sizeof(int32_t), hipMemcpyDeviceToHost, stream));
         if (out_logits_host) {
@@ -2574,6 +2605,9 @@ void* sj_engine_create_ex(const char* ckpt_path, const char* /*unused*/, const c
 
 void sj_engine_destroy(void* h) { delete static_cast<strixjet::StrixJetEngine*>(h); }
 void sj_engine_reset(void* h)   { static_cast<strixjet::StrixJetEngine*>(h)->reset(); }
+void sj_engine_set_cancel_ptr(void* h, const int32_t* ptr) {
+    static_cast<strixjet::StrixJetEngine*>(h)->cancel_ptr = ptr;
+}
 
 int32_t sj_engine_forward_ex(void* h, const int32_t* ids, int T, float* out_logits, int populate_mtp) {
     try {

@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -391,9 +392,11 @@ async fn post_chat_completions(
         .unwrap_or(false);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let cancel = Arc::new(AtomicI32::new(0));
+    let cancel_gen = cancel.clone();
     let eng = state.eng.clone();
     tokio::task::spawn_blocking(move || {
-        eng.generate(&gen_req, &tx);
+        eng.generate_cancellable(&gen_req, &tx, Some(&cancel_gen));
     });
 
     if stream {
@@ -410,9 +413,20 @@ async fn post_chat_completions(
                 "model": model,
                 "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null}],
             });
-            let _ = sse_tx.send(Ok(Event::default().data(init.to_string())));
+            if sse_tx.send(Ok(Event::default().data(init.to_string()))).is_err() {
+                cancel.store(1, Ordering::Relaxed);
+                return;
+            }
 
-            while let Some(ev) = rx.recv().await {
+            loop {
+                let maybe_ev = tokio::select! {
+                    _ = sse_tx.closed() => {
+                        cancel.store(1, Ordering::Relaxed);
+                        break;
+                    }
+                    ev = rx.recv() => ev,
+                };
+                let Some(ev) = maybe_ev else { break };
                 match ev {
                     GenEvent::Token { text, thinking, .. } => {
                         let delta = if thinking {
@@ -428,6 +442,7 @@ async fn post_chat_completions(
                             "choices": [{"index": 0, "delta": delta, "finish_reason": Value::Null}],
                         });
                         if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                            cancel.store(1, Ordering::Relaxed);
                             break;
                         }
                     }
