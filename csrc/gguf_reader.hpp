@@ -524,19 +524,22 @@ public:
         data_ = map_ + data_base + found_off;
         row_bytes_ = ggml_type_nbytes(type_, head_dim_);
         ::madvise(map_, fsize_, MADV_RANDOM);
-        // Background sequential pre-fault into OS page cache so random 4KB lookups never stall on SSD
+        // Background sequential 16MB pread into OS page cache (~4-6s for 21.8 GB on Gen4 NVMe)
+        // so random 4KB PLE lookups never stall on SSD!
         bool do_preload = !(std::getenv("STRIXJET_PLE_PRELOAD") && std::atoi(std::getenv("STRIXJET_PLE_PRELOAD")) == 0);
         if (do_preload && fsize_ > 0) {
             stop_warmup_.store(false, std::memory_order_relaxed);
-            const uint8_t* base = map_;
+            int fd_copy = fd_;
             size_t total = fsize_;
-            warmup_thread_ = std::thread([this, base, total]() {
-                volatile uint64_t sink = 0;
-                for (size_t off = 0; off < total; off += 4096) {
-                    if ((off & ((16u << 20) - 1u)) == 0 && stop_warmup_.load(std::memory_order_relaxed)) break;
-                    sink += base[off];
+            warmup_thread_ = std::thread([this, fd_copy, total]() {
+                constexpr size_t CHUNK = 16u << 20;
+                std::vector<uint8_t> buf(CHUNK);
+                for (size_t off = 0; off < total; off += CHUNK) {
+                    if (stop_warmup_.load(std::memory_order_relaxed)) break;
+                    size_t n = std::min(CHUNK, total - off);
+                    ssize_t r = ::pread(fd_copy, buf.data(), n, static_cast<off_t>(off));
+                    if (r <= 0) break;
                 }
-                (void)sink;
             });
         }
         return true;

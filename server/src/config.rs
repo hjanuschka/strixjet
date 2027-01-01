@@ -150,7 +150,7 @@ impl Config {
         let mtp_min_k = env_usize("STRIXJET_MTP_MIN_K", 1).clamp(1, mtp_k);
         let mtp_max_k = env_usize("STRIXJET_MTP_MAX_K", 8).clamp(mtp_k, 8);
         let mtp_min_margin = env_f32("STRIXJET_MTP_MIN_MARGIN", 1.6);
-        let mtp_v_draft = env_usize("STRIXJET_MTP_VDRAFT", 248320);
+        let mtp_v_draft = env_usize("STRIXJET_MTP_VDRAFT", 65536);
 
         let (pld_ngram, pld_chain) = match env_str("STRIXJET_PLD").as_deref() {
             Some("0" | "false" | "off" | "no") => (0, 0),

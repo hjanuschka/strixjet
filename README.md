@@ -68,9 +68,10 @@ All measurements taken end-to-end through the Rust HTTP server (`/v1/chat/comple
 
 | Workload | Result | Notes |
 | --- | --- | --- |
-| Code generation (`python_btree`, 512 tok, cold) | **77.8 tok/s** (`6.58s`) | Built-in `blk.40` MTP active |
-| Code generation (`python_btree`, 512 tok, cached prompt) | **82.0 – 88.0 tok/s** | Byte-identical (`cold == cached`) |
-| Technical prose (384 tok) | **56.2 tok/s** (`6.83s`) | Full 248K draft vocab (`v_draft=248320`) |
+| Code generation (`python_btree`, 512 tok, greedy `temp=0.0`) | **116.1 tok/s** (`4.52s`) | Built-in `blk.40` MTP, HIP Graphs, byte-identical (`cold == cached`) |
+| Code generation (`python_btree`, 512 tok, sampled `temp=1.0`) | **112.5 tok/s** (`4.55s`) | Exact lossless speculative rejection sampling (`seed` deterministic) |
+| Creative long-form poetry (768 tok, sampled `temp=1.0`) | **75 – 83 tok/s** | Default `top_p=0.95`, `top_k=20` with lossless speculative sampling |
+| Plain single-token decode (`T=1`, no speculation) | **72.0 tok/s** (`13.9 ms`) | Fused HC + BF16 parallel router + fused MoE shared expert + DeltaNet |
 | 3,006-token prefill (cold / warm prefix cache) | **3.22s** cold / **0.31s** warm | Wave32 WMMA prefill + snapshot restore |
 | First-launch GPU JIT pack (`56 GiB` GGUF → `18 GiB` `.strix`) | **75.8s** | One-time per model; cached reload **~2s** |
 | Structured JSON Schema (`llguidance`) | **Pass** (`1.99s`) | Strict schema-constrained sampling |
@@ -150,7 +151,7 @@ curl http://127.0.0.1:8731/v1/chat/completions \
 | `STRIXJET_CACHE_DIR` | `~/.cache/strixjet` | Directory for cached `.strix` JIT-packed weights and exported tokenizers |
 | `STRIXJET_MTP` | `true` | Enable built-in MTP speculative decoding when present in the model |
 | `STRIXJET_MTP_K` / `STRIXJET_MTP_MAX_K` | `3` / `8` | Target and maximum speculative draft depth |
-| `STRIXJET_MTP_VDRAFT` | `248320` | Vocabulary slice evaluated during MTP draft steps |
+| `STRIXJET_MTP_VDRAFT` | `65536` | Initial draft vocabulary slice (auto-widens to full vocab when needed) |
 | `STRIXJET_PLD` | `5,6` | Prompt-lookup speculative decoding (`ngram,chain`; `0` to disable) |
 | `STRIXJET_PROMPT_CACHE_MB` | `4096` | RAM budget for prefix KV/recurrent state snapshots |
 | `STRIXJET_PLE_PRELOAD` | `1` | Background sequential pre-fault of mmap'd PLE N-gram tables into page cache |

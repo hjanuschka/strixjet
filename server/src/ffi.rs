@@ -14,6 +14,12 @@ type FnMtpDraftAdaptiveV =
     unsafe extern "C" fn(*mut c_void, i32, c_int, c_int, c_float, c_int, *mut i32) -> c_int;
 type FnVerifyGreedy =
     unsafe extern "C" fn(*mut c_void, *const i32, c_int, *mut i32, *mut c_float) -> c_int;
+type FnMtpDraftStepTopk =
+    unsafe extern "C" fn(*mut c_void, i32, c_int, c_int, *mut i32, *mut c_float) -> c_int;
+type FnVerifyTopk =
+    unsafe extern "C" fn(*mut c_void, *const i32, c_int, *mut i32, *mut c_float) -> c_int;
+type FnVerifyCommit =
+    unsafe extern "C" fn(*mut c_void, *const i32, c_int, c_int, i32);
 type FnSnapshotSave = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnSnapshotRestore = unsafe extern "C" fn(*mut c_void, c_int, *mut c_float) -> i32;
 type FnSnapshotFree = unsafe extern "C" fn(*mut c_void, c_int);
@@ -30,6 +36,9 @@ pub struct HipEngineFfi {
     fn_mtp_draft: FnMtpDraft,
     fn_mtp_draft_adaptive_v: FnMtpDraftAdaptiveV,
     fn_verify_greedy: FnVerifyGreedy,
+    fn_mtp_draft_step_topk: Option<FnMtpDraftStepTopk>,
+    fn_verify_topk: Option<FnVerifyTopk>,
+    fn_verify_commit: Option<FnVerifyCommit>,
     fn_snapshot_save: FnSnapshotSave,
     fn_snapshot_restore: FnSnapshotRestore,
     fn_snapshot_free: FnSnapshotFree,
@@ -90,6 +99,12 @@ impl HipEngineFfi {
             let fn_mtp_draft_adaptive_v: FnMtpDraftAdaptiveV =
                 *lib.get(b"sj_engine_mtp_draft_adaptive_v\0")?;
             let fn_verify_greedy: FnVerifyGreedy = *lib.get(b"sj_engine_verify_greedy\0")?;
+            let fn_mtp_draft_step_topk: Option<FnMtpDraftStepTopk> =
+                lib.get::<FnMtpDraftStepTopk>(b"sj_engine_mtp_draft_step_topk\0").ok().map(|s| *s);
+            let fn_verify_topk: Option<FnVerifyTopk> =
+                lib.get::<FnVerifyTopk>(b"sj_engine_verify_topk\0").ok().map(|s| *s);
+            let fn_verify_commit: Option<FnVerifyCommit> =
+                lib.get::<FnVerifyCommit>(b"sj_engine_verify_commit\0").ok().map(|s| *s);
             let fn_snapshot_save: FnSnapshotSave = *lib.get(b"sj_engine_snapshot_save\0")?;
             let fn_snapshot_restore: FnSnapshotRestore = *lib.get(b"sj_engine_snapshot_restore\0")?;
             let fn_snapshot_free: FnSnapshotFree = *lib.get(b"sj_engine_snapshot_free\0")?;
@@ -134,6 +149,9 @@ impl HipEngineFfi {
                 fn_mtp_draft,
                 fn_mtp_draft_adaptive_v,
                 fn_verify_greedy,
+                fn_mtp_draft_step_topk,
+                fn_verify_topk,
+                fn_verify_commit,
                 fn_snapshot_save,
                 fn_snapshot_restore,
                 fn_snapshot_free,
@@ -207,6 +225,67 @@ impl HipEngineFfi {
                 out_next.as_mut_ptr(),
                 std::ptr::null_mut(),
             ) as usize
+        }
+    }
+
+    #[inline]
+    pub fn has_spec_sample(&self) -> bool {
+        self.fn_mtp_draft_step_topk.is_some()
+            && self.fn_verify_topk.is_some()
+            && self.fn_verify_commit.is_some()
+    }
+
+    #[inline]
+    pub fn mtp_draft_step_topk(
+        &mut self,
+        cur_tok: i32,
+        step: usize,
+        v_draft: usize,
+        out_ids64: &mut [i32; 64],
+        out_vals64: &mut [f32; 64],
+    ) -> usize {
+        if let Some(f) = self.fn_mtp_draft_step_topk {
+            unsafe {
+                f(
+                    self.handle,
+                    cur_tok,
+                    step as c_int,
+                    v_draft as c_int,
+                    out_ids64.as_mut_ptr(),
+                    out_vals64.as_mut_ptr(),
+                ) as usize
+            }
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn verify_topk(
+        &mut self,
+        ids: &[i32],
+        out_ids64: &mut [i32],
+        out_vals64: &mut [f32],
+    ) -> usize {
+        if let Some(f) = self.fn_verify_topk {
+            unsafe {
+                f(
+                    self.handle,
+                    ids.as_ptr(),
+                    ids.len() as c_int,
+                    out_ids64.as_mut_ptr(),
+                    out_vals64.as_mut_ptr(),
+                ) as usize
+            }
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn verify_commit(&mut self, ids: &[i32], n_keep: usize, last_tok: i32) {
+        if let Some(f) = self.fn_verify_commit {
+            unsafe { f(self.handle, ids.as_ptr(), ids.len() as c_int, n_keep as c_int, last_tok) }
         }
     }
 

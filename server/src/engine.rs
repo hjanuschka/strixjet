@@ -742,11 +742,143 @@ impl StrixJetEngine {
                 continue;
             }
 
-            // Advance engine from tok_id: speculative decoding when greedy & unconstrained!
+            // Advance engine from tok_id: speculative decoding for BOTH greedy AND stochastic sampling!
             let need_l = base_need_logits || (matcher.is_some() && !in_thinking);
-            let can_spec = !need_l && ((self.has_mtp && self.cfg.mtp_enabled) || self.cfg.pld_ngram > 0);
+            let can_spec_greedy =
+                !need_l && ((self.has_mtp && self.cfg.mtp_enabled) || self.cfg.pld_ngram > 0);
+            let no_penalties = req.presence_penalty == 0.0
+                && req.frequency_penalty == 0.0
+                && (req.repetition_penalty - 1.0).abs() <= 1e-6
+                && req.logit_bias.as_ref().map(|m| m.is_empty()).unwrap_or(true);
+            let can_spec_sample = req.temperature > 0.0
+                && no_penalties
+                && (matcher.is_none() || in_thinking)
+                && (req.top_k == 0 || req.top_k <= 64)
+                && self.has_mtp
+                && self.cfg.mtp_enabled
+                && st.ffi.has_spec_sample();
 
-            if can_spec {
+            if can_spec_sample {
+                let rem_budget = max_tokens - completion_tokens;
+                let mut k_cap = self.cfg.mtp_max_k.min(rem_budget.saturating_sub(1)).min(6);
+                if in_thinking {
+                    k_cap = k_cap.min(think_limit.saturating_sub(gen_think_count + 1));
+                }
+                if all_toks.len() + k_cap + 1 >= self.cfg.ctx {
+                    k_cap = 0;
+                }
+                if k_cap >= 1 {
+                    let k_lo = self.cfg.mtp_min_k.max(2).min(k_cap);
+                    let max_eff = if ema_rounds >= 3 && ema_acc < 0.72 { 3 } else { 6 };
+                    let k_want = cur_mtp_k.max(k_lo).min(k_cap).min(max_eff);
+                    let mut s_drafts: Vec<i32> = Vec::with_capacity(k_want);
+                    let mut s_qs: Vec<Vec<(i32, f32)>> = Vec::with_capacity(k_want);
+                    let mut d_ids = [0i32; 64];
+                    let mut d_vals = [0.0f32; 64];
+                    let mut cur_d = tok_id;
+                    for s in 0..k_want {
+                        let got = st.ffi.mtp_draft_step_topk(cur_d, s, cur_v_draft, &mut d_ids, &mut d_vals);
+                        if got == 0 {
+                            break;
+                        }
+                        let q_s = Self::dist_from_topk64(&d_ids, &d_vals, req);
+                        if q_s.is_empty() {
+                            break;
+                        }
+                        let next_d = Self::sample_dist(&q_s, &mut rng);
+                        if self.eos_ids.contains(&next_d)
+                            || (in_thinking && matcher.is_some() && next_d == self.think_end_id)
+                        {
+                            break;
+                        }
+                        s_drafts.push(next_d);
+                        s_qs.push(q_s);
+                        cur_d = next_d;
+                    }
+
+                    if !s_drafts.is_empty() {
+                        let nd = s_drafts.len().min(8);
+                        ver_in[0] = tok_id;
+                        ver_in[1..1 + nd].copy_from_slice(&s_drafts[..nd]);
+                        let mut v_ids = [0i32; 10 * 64];
+                        let mut v_vals = [0.0f32; 10 * 64];
+                        let got_t = st.ffi.verify_topk(&ver_in[..1 + nd], &mut v_ids, &mut v_vals);
+                        if got_t == 1 + nd {
+                            pending.clear();
+                            pend_idx = 0;
+                            let mut n_keep = 0usize;
+                            let mut all_accepted = true;
+                            for i in 0..nd {
+                                let p_i = Self::dist_from_topk64(
+                                    &v_ids[i * 64..(i + 1) * 64],
+                                    &v_vals[i * 64..(i + 1) * 64],
+                                    req,
+                                );
+                                let d = s_drafts[i];
+                                let pd = p_i.iter().find(|&&(id, _)| id == d).map(|&(_, p)| p).unwrap_or(0.0);
+                                let qd = s_qs[i].iter().find(|&&(id, _)| id == d).map(|&(_, q)| q).unwrap_or(0.0);
+                                let accept = if qd <= 0.0 {
+                                    false
+                                } else if pd >= qd {
+                                    true
+                                } else {
+                                    rng.gen::<f32>() * qd < pd
+                                };
+                                if accept {
+                                    pending.push(d);
+                                    n_keep += 1;
+                                } else {
+                                    let bonus = Self::sample_residual(&p_i, &s_qs[i], &mut rng);
+                                    pending.push(bonus);
+                                    n_keep += 1;
+                                    all_accepted = false;
+                                    break;
+                                }
+                            }
+                            if all_accepted {
+                                let p_last = Self::dist_from_topk64(
+                                    &v_ids[nd * 64..(nd + 1) * 64],
+                                    &v_vals[nd * 64..(nd + 1) * 64],
+                                    req,
+                                );
+                                let bonus = Self::sample_dist(&p_last, &mut rng);
+                                pending.push(bonus);
+                                n_keep = nd + 1;
+                            }
+                            let last_tok = *pending.last().unwrap_or(&tok_id);
+                            st.ffi.verify_commit(&ver_in[..1 + nd], n_keep, last_tok);
+
+                            let n_acc = n_keep.saturating_sub(1);
+                            spec_head_rounds += 1;
+                            spec_head_drafted += nd;
+                            spec_head_accepted += n_acc;
+                            ema_acc = 0.80 * ema_acc + 0.20 * (n_acc as f32 / nd.max(1) as f32);
+                            ema_rounds += 1;
+                            if n_acc == nd && nd >= cur_mtp_k {
+                                cur_mtp_k = (nd + 1).min(self.cfg.mtp_max_k.min(6));
+                            } else if n_acc == 0 || (nd >= 3 && n_acc + 2 <= nd) {
+                                cur_mtp_k = nd.saturating_sub(1).max(k_lo);
+                            }
+                            for &vt in &pending {
+                                if cur_v_draft < self.vocab_size && vt >= cur_v_draft as i32 && vt < 151643 {
+                                    v_draft_misses += 1;
+                                    if v_draft_misses >= 2 {
+                                        v_draft_misses = 0;
+                                        if cur_v_draft < 98304 && vt < 98304 {
+                                            cur_v_draft = 98304;
+                                        } else {
+                                            cur_v_draft = self.vocab_size;
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if can_spec_greedy {
                 let rem_budget = max_tokens - completion_tokens;
                 let max_k = if self.has_mtp && self.cfg.mtp_enabled {
                     self.cfg.mtp_max_k
@@ -1200,5 +1332,107 @@ impl StrixJetEngine {
             }
         }
         probs.last().map(|&(i, _)| i as i32).unwrap_or(arg_id)
+    }
+
+    fn dist_from_topk64(ids64: &[i32], vals64: &[f32], req: &GenRequest) -> Vec<(i32, f32)> {
+        let k = if req.top_k > 0 && req.top_k < 64 {
+            req.top_k
+        } else {
+            64
+        };
+        let inv_t = 1.0 / req.temperature.max(1e-5);
+        let mut max_v = f32::NEG_INFINITY;
+        let mut n_valid = 0usize;
+        for i in 0..k.min(ids64.len()) {
+            if ids64[i] < 0 || !vals64[i].is_finite() {
+                break;
+            }
+            if vals64[i] > max_v {
+                max_v = vals64[i];
+            }
+            n_valid += 1;
+        }
+        if n_valid == 0 {
+            return Vec::new();
+        }
+        let mut probs: Vec<(i32, f32)> = Vec::with_capacity(n_valid);
+        let mut sum_p = 0.0f32;
+        for i in 0..n_valid {
+            let p = ((vals64[i] - max_v) * inv_t).exp();
+            probs.push((ids64[i], p));
+            sum_p += p;
+        }
+        if sum_p <= 0.0 || !sum_p.is_finite() {
+            return vec![(ids64[0], 1.0)];
+        }
+        for (_, p) in &mut probs {
+            *p /= sum_p;
+        }
+        if req.min_p > 0.0 {
+            let thresh = probs[0].1 * req.min_p;
+            probs.retain(|(_, p)| *p >= thresh);
+        }
+        if req.top_p < 1.0 && probs.len() > 1 {
+            let mut cum = 0.0f32;
+            let mut cut = probs.len();
+            for (idx, (_, p)) in probs.iter().enumerate() {
+                cum += *p;
+                if cum >= req.top_p {
+                    cut = idx + 1;
+                    break;
+                }
+            }
+            probs.truncate(cut.max(1));
+        }
+        let renorm: f32 = probs.iter().map(|(_, p)| *p).sum();
+        if renorm > 0.0 {
+            for (_, p) in &mut probs {
+                *p /= renorm;
+            }
+        }
+        probs
+    }
+
+    fn sample_dist(probs: &[(i32, f32)], rng: &mut StdRng) -> i32 {
+        if probs.is_empty() {
+            return 0;
+        }
+        let r: f32 = rng.gen::<f32>();
+        let mut acc = 0.0f32;
+        for &(id, p) in probs {
+            acc += p;
+            if r <= acc {
+                return id;
+            }
+        }
+        probs.last().map(|&(id, _)| id).unwrap_or(0)
+    }
+
+    fn sample_residual(p: &[(i32, f32)], q: &[(i32, f32)], rng: &mut StdRng) -> i32 {
+        if p.is_empty() {
+            return 0;
+        }
+        let mut res: Vec<(i32, f32)> = Vec::with_capacity(p.len());
+        let mut sum_r = 0.0f32;
+        for &(id, pv) in p {
+            let qv = q.iter().find(|&&(qid, _)| qid == id).map(|&(_, v)| v).unwrap_or(0.0);
+            let diff = (pv - qv).max(0.0);
+            if diff > 0.0 {
+                res.push((id, diff));
+                sum_r += diff;
+            }
+        }
+        if sum_r <= 1e-12 {
+            return Self::sample_dist(p, rng);
+        }
+        let r: f32 = rng.gen::<f32>() * sum_r;
+        let mut acc = 0.0f32;
+        for &(id, rv) in &res {
+            acc += rv;
+            if r <= acc {
+                return id;
+            }
+        }
+        res.last().map(|&(id, _)| id).unwrap_or(p[0].0)
     }
 }

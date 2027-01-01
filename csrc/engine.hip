@@ -105,7 +105,8 @@ struct LayerWeights {
 
     // Sparse MoE + Shared Expert (qwen4exp)
     bool is_moe = false;
-    float* moe_gate_inp = nullptr;      // (E, H) f32
+    float* moe_gate_inp = nullptr;      // (E, H) f32 (for prefill)
+    uint16_t* moe_gate_inp_bf16 = nullptr; // (E, H) bf16 (2x faster decode router!)
     Sj4MoeWeight moe_gate, moe_up, moe_down;
     float* sh_gate_inp = nullptr;       // (H,) f32
     Sj4Weight sh_gate, sh_up, sh_down;
@@ -851,10 +852,20 @@ public:
 
     __half*   d_sj4_xh = nullptr;         // (MAX_CHUNK * HC, max_K_pad)
     float*    d_splitk_buf = nullptr;     // (16 * MAX_VERIFY * 4096) f32 for split-K & MoE down partials
-    float*    d_router_logits = nullptr;  // (MAX_CHUNK * 512) f32 for tiled prefill router
+    float*    d_router_logits = nullptr;  // (MAX_CHUNK * 512) f32 for tiled router
+    float*    d_sh_gate_scale = nullptr;  // (MAX_VERIFY,) f32 fused shared-expert gate sigmoid
     float*    d_logits = nullptr;         // (MAX_VERIFY, V)
     int32_t*  d_argmax = nullptr;         // (MAX_VERIFY,)
     int32_t*  h_argmax = nullptr;
+    int32_t*  d_topk64_ids = nullptr;     // (MAX_VERIFY, 64)
+    float*    d_topk64_vals = nullptr;    // (MAX_VERIFY, 64)
+    int32_t*  h_topk64_ids = nullptr;
+    float*    h_topk64_vals = nullptr;
+
+    int32_t*  d_mtp_pos_var = nullptr;    // (1,) device position var for HIP-graphed MTP
+    hipGraphExec_t mtp_graph_exec = nullptr;
+    int mtp_graph_vlimit = -1;
+    int mtp_graph_topk = 0;
 
     hipGraphExec_t graph_exec[MAX_VERIFY + 1] = {};
     bool use_graphs = true;
@@ -951,6 +962,15 @@ public:
         }
 
         L.moe_gate_inp = static_cast<float*>(upload_raw(sf.data(dp + "moe_gate_inp"), sf.meta(dp + "moe_gate_inp").nbytes));
+        {
+            int64_t n_elems = static_cast<int64_t>(sf.meta(dp + "moe_gate_inp").nbytes) / sizeof(float);
+            uint16_t* p_bf16 = nullptr;
+            HIP_CHECK(hipMalloc(&p_bf16, static_cast<size_t>(n_elems) * sizeof(uint16_t)));
+            weight_allocs.push_back(p_bf16);
+            hipLaunchKernelGGL(k_cast_to_bf16, dim3(static_cast<unsigned>((n_elems + 255) / 256)), dim3(256), 0, stream,
+                               reinterpret_cast<const uint8_t*>(L.moe_gate_inp), p_bf16, n_elems, 0);
+            L.moe_gate_inp_bf16 = p_bf16;
+        }
         L.moe_gate     = upload_sj4_moe(sf, dp + "moe_gate");
         L.moe_up       = upload_sj4_moe(sf, dp + "moe_up");
         L.moe_down     = upload_sj4_moe(sf, dp + "moe_down");
@@ -1143,7 +1163,7 @@ public:
             HIP_CHECK(hipMalloc(&d_topk_w,   static_cast<size_t>(max_slots) * sizeof(float)));
             HIP_CHECK(hipHostMalloc(&h_topk_idx, static_cast<size_t>(max_slots) * sizeof(int32_t), hipHostMallocDefault));
             HIP_CHECK(hipHostMalloc(&h_topk_w,   static_cast<size_t>(max_slots) * sizeof(float), hipHostMallocDefault));
-            HIP_CHECK(hipMalloc(&d_moe_act_h, static_cast<size_t>(max_slots) * cfg.moe_intermediate_size * sizeof(__half)));
+            HIP_CHECK(hipMalloc(&d_moe_act_h, static_cast<size_t>(MAX_CHUNK) * (topk + 1) * cfg.moe_intermediate_size * sizeof(__half)));
             HIP_CHECK(hipMalloc(&d_moe_y_f32, static_cast<size_t>(MAX_CHUNK) * H * sizeof(float)));
             HIP_CHECK(hipMalloc(&d_tile_exp,   static_cast<size_t>(max_tiles) * sizeof(int32_t)));
             HIP_CHECK(hipMalloc(&d_tile_beg,   static_cast<size_t>(max_tiles) * sizeof(int32_t)));
@@ -1167,15 +1187,21 @@ public:
                 HIP_CHECK(hipMalloc(&d_mtp_res_hc,  static_cast<size_t>(MAX_CHUNK) * hc_dim * sizeof(uint16_t)));
                 HIP_CHECK(hipMalloc(&d_mtp_margin,  sizeof(float)));
                 HIP_CHECK(hipHostMalloc(&h_mtp_margin, sizeof(float), hipHostMallocDefault));
+                HIP_CHECK(hipMalloc(&d_mtp_pos_var, sizeof(int32_t)));
             }
         }
 
         HIP_CHECK(hipMalloc(&d_sj4_xh, static_cast<size_t>(MAX_CHUNK) * std::max(HC, 1) * max_k_pad * sizeof(__half)));
         HIP_CHECK(hipMalloc(&d_splitk_buf, static_cast<size_t>(16) * MAX_VERIFY * 4096 * sizeof(float)));
         HIP_CHECK(hipMalloc(&d_router_logits, static_cast<size_t>(MAX_CHUNK) * 512 * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_sh_gate_scale, MAX_VERIFY * sizeof(float)));
         HIP_CHECK(hipMalloc(&d_logits, static_cast<size_t>(MAX_VERIFY) * cfg.vocab_size * sizeof(float)));
         HIP_CHECK(hipMalloc(&d_argmax, MAX_VERIFY * sizeof(int32_t)));
         HIP_CHECK(hipHostMalloc(&h_argmax, MAX_VERIFY * sizeof(int32_t), hipHostMallocDefault));
+        HIP_CHECK(hipMalloc(&d_topk64_ids, MAX_VERIFY * 64 * sizeof(int32_t)));
+        HIP_CHECK(hipMalloc(&d_topk64_vals, MAX_VERIFY * 64 * sizeof(float)));
+        HIP_CHECK(hipHostMalloc(&h_topk64_ids, MAX_VERIFY * 64 * sizeof(int32_t), hipHostMallocDefault));
+        HIP_CHECK(hipHostMalloc(&h_topk64_vals, MAX_VERIFY * 64 * sizeof(float), hipHostMallocDefault));
 
         reset();
         std::fprintf(stderr, "[strixjet] loaded arch=%s L=%d (full=%d lin=%d) H=%d Q=%d KV=%d D=%d E=%d/%d V=%d mtp=%d ctx=%d\n",
@@ -1187,6 +1213,7 @@ public:
 
     ~StrixJetEngine() {
         for (int t = 0; t <= MAX_VERIFY; ++t) if (graph_exec[t]) (void)hipGraphExecDestroy(graph_exec[t]);
+        if (mtp_graph_exec) (void)hipGraphExecDestroy(mtp_graph_exec);
         for (auto& kv : snapshots) if (kv.second.h_blob) (void)hipHostFree(kv.second.h_blob);
         for (void* p : weight_allocs) (void)hipFree(p);
         auto fre = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
@@ -1197,7 +1224,7 @@ public:
         fre(d_idx_k_ring); fre(d_idx_k_pool); fre(d_idx_q_raw); fre(d_idx_q); fre(d_idx_k_raw);
         fre(d_qsa_scores); fre(d_qsa_top_blocks);
         fre(d_mtp_k_cache); fre(d_mtp_v_cache); fre(d_mtp_h_trunk); fre(d_mtp_h_cur);
-        fre(d_mtp_eh_in); fre(d_mtp_res_hc); fre(d_mtp_margin); hfre(h_mtp_margin);
+        fre(d_mtp_eh_in); fre(d_mtp_res_hc); fre(d_mtp_margin); hfre(h_mtp_margin); fre(d_mtp_pos_var);
         fre(d_tokens); fre(d_pos_var); fre(d_h); fre(d_norm); fre(d_res_hc); fre(d_hc_xn);
         fre(d_hc_lo); fre(d_hc_gate); fre(d_hc_inject); fre(d_ple_emb); hfre(h_ple_emb);
         fre(d_ple_key); fre(d_ple_val); fre(d_ple_gated); fre(d_ple_nc);
@@ -1208,7 +1235,9 @@ public:
         fre(d_moe_act_h); fre(d_moe_y_f32);
         fre(d_tile_exp); fre(d_tile_beg); fre(d_tile_len); fre(d_sorted_tok); fre(d_sorted_w);
         hfre(h_tile_exp); hfre(h_tile_beg); hfre(h_tile_len); hfre(h_sorted_tok); hfre(h_sorted_w);
-        fre(d_sj4_xh); fre(d_splitk_buf); fre(d_router_logits); fre(d_logits); fre(d_argmax); hfre(h_argmax);
+        fre(d_sj4_xh); fre(d_splitk_buf); fre(d_router_logits); fre(d_sh_gate_scale);
+        fre(d_logits); fre(d_argmax); hfre(h_argmax);
+        fre(d_topk64_ids); fre(d_topk64_vals); hfre(h_topk64_ids); hfre(h_topk64_vals);
         if (stream) (void)hipStreamDestroy(stream);
     }
 
@@ -1341,6 +1370,43 @@ public:
         int hc_dim = HC * H;
         float inv_hc = 1.0f / static_cast<float>(HC);
 
+        if (T <= 9 && cfg.hc_lowrank <= 256 && (H & 127) == 0 && (cfg.hc_lowrank & 127) == 0) {
+            // Fast fused decode/verify path: 9 kernels -> 4 kernels (5 with inject), zero d_hc_lo / d_hc_gate round-trips!
+            hipLaunchKernelGGL(k_hc_norm_fwht128, dim3(T * HC), dim3(256), 0, stream,
+                               res_hc, hc.norm, d_hc_xn, d_sj4_xh, T, HC, H, cfg.rms_norm_eps);
+
+            int ng_dn = hc.down.N_pad / 128;
+            int split_k = std::min(16, hc.down.K_pad / 256);
+            if (T == 1) {
+                hipLaunchKernelGGL((k_sj4_gemv_splitk<1>), dim3(ng_dn, split_k), dim3(256), 0, stream,
+                                   hc.down.packed, d_sj4_xh, d_splitk_buf, 1, hc.down.N_pad, hc.down.K_pad, split_k);
+            } else if (T <= 4) {
+                hipLaunchKernelGGL((k_sj4_gemv_splitk<4>), dim3(ng_dn, split_k), dim3(256), 0, stream,
+                                   hc.down.packed, d_sj4_xh, d_splitk_buf, T, hc.down.N_pad, hc.down.K_pad, split_k);
+            } else {
+                hipLaunchKernelGGL((k_sj4_gemv_splitk<9>), dim3(ng_dn, split_k), dim3(256), 0, stream,
+                                   hc.down.packed, d_sj4_xh, d_splitk_buf, T, hc.down.N_pad, hc.down.K_pad, split_k);
+            }
+            hipLaunchKernelGGL(k_hc_down_reduce_silu_fwht, dim3(ng_dn, T), dim3(32), 0, stream,
+                               d_splitk_buf, hc.down.scales, d_sj4_xh, T, hc.down.N_pad, split_k, inv_hc);
+
+            if (T == 1) {
+                hipLaunchKernelGGL((k_hc_up_collapse_fused<1>), dim3(H / 128), dim3(256), 0, stream,
+                                   hc.up.packed, hc.up.scales, d_sj4_xh, d_hc_xn, mixed_out, 1, HC, H, hc.up.K_pad);
+            } else if (T <= 4) {
+                hipLaunchKernelGGL((k_hc_up_collapse_fused<4>), dim3(H / 128), dim3(256), 0, stream,
+                                   hc.up.packed, hc.up.scales, d_sj4_xh, d_hc_xn, mixed_out, T, HC, H, hc.up.K_pad);
+            } else {
+                hipLaunchKernelGGL((k_hc_up_collapse_fused<9>), dim3(H / 128), dim3(256), 0, stream,
+                                   hc.up.packed, hc.up.scales, d_sj4_xh, d_hc_xn, mixed_out, T, HC, H, hc.up.K_pad);
+            }
+            if (compute_inject && hc.inject) {
+                hipLaunchKernelGGL(k_hc_inject_matvec, dim3(HC, T), dim3(256), 0, stream,
+                                   d_hc_xn, hc.inject, d_hc_inject, T, HC, hc_dim, inv_hc);
+            }
+            return;
+        }
+
         hipLaunchKernelGGL(k_hc_grouped_rmsnorm, dim3(T * HC), dim3(256), 0, stream,
                            res_hc, hc.norm, d_hc_xn, T, HC, H, cfg.rms_norm_eps);
         run_sj4(hc.down, d_hc_xn, d_hc_lo, nullptr, T, false);
@@ -1351,13 +1417,8 @@ public:
         hipLaunchKernelGGL(k_hc_gate_collapse_bf16, dim3(T), dim3(256), 0, stream,
                            d_hc_xn, d_hc_gate, mixed_out, T, HC, H);
         if (compute_inject && hc.inject) {
-            if (T >= 10) {
-                hipLaunchKernelGGL(k_bf16_gemm_tiled, dim3((HC + 7) / 8, (T + 15) / 16), dim3(256), 0, stream,
-                                   d_hc_xn, hc.inject, nullptr, d_hc_inject, T, HC, hc_dim, inv_hc);
-            } else {
-                hipLaunchKernelGGL(k_hc_inject_matvec, dim3(HC, T), dim3(256), 0, stream,
-                                   d_hc_xn, hc.inject, d_hc_inject, T, HC, hc_dim, inv_hc);
-            }
+            hipLaunchKernelGGL(k_bf16_gemm_tiled, dim3((HC + 7) / 8, (T + 15) / 16), dim3(256), 0, stream,
+                               d_hc_xn, hc.inject, nullptr, d_hc_inject, T, HC, hc_dim, inv_hc);
         }
     }
 
@@ -1440,7 +1501,8 @@ public:
     }
 
     // ---- Qwen4 Sparse MoE + Shared Expert Block ----
-    void run_qwen4_moe(const LayerWeights& L, const uint16_t* x_in, uint16_t* out_bf16, int T) {
+    void run_qwen4_moe(const LayerWeights& L, const uint16_t* x_in, uint16_t* out_bf16, int T,
+                       uint16_t* hc_res_combine = nullptr) {
         int H = cfg.hidden_size;
         int E = cfg.num_experts;
         int topk = cfg.num_experts_per_tok;
@@ -1451,36 +1513,73 @@ public:
         if (T >= 10) {
             hipLaunchKernelGGL(k_moe_router_logits_tiled, dim3((E + 7) / 8, (T + 15) / 16), dim3(256), 0, stream,
                                x_in, L.moe_gate_inp, d_router_logits, T, H, E);
-            hipLaunchKernelGGL(k_moe_softmax_topk, dim3(T), dim3(32), 0, stream,
+            hipLaunchKernelGGL(k_moe_softmax_topk_fast, dim3(T), dim3(256), 0, stream,
                                d_router_logits, d_topk_idx, d_topk_w, T, E, topk);
+            hipLaunchKernelGGL(k_sj4_in_fwht128, dim3(H / 128, T), dim3(32), 0, stream,
+                               x_in, d_sj4_xh, T, H, H);
+            run_sj4(L.sh_gate, x_in, d_mlp_g, nullptr, T, true);
+            run_sj4(L.sh_up,   x_in, d_mlp_u, nullptr, T, true);
         } else {
-            hipLaunchKernelGGL(k_moe_router_topk, dim3(T), dim3(256), 0, stream,
-                               x_in, L.moe_gate_inp, d_topk_idx, d_topk_w, T, H, E, topk);
+            // Decode / Verify path: 33-block BF16 parallel router (2x less DRAM!) + fused shared gate sigmoid!
+            int rblocks = (E + 7) / 8 + 1;
+            if (T == 1) {
+                hipLaunchKernelGGL((k_moe_router_logits_decode_bf16<1>), dim3(rblocks), dim3(256), 0, stream,
+                                   x_in, L.moe_gate_inp_bf16, L.sh_gate_inp, d_router_logits, d_sh_gate_scale, 1, H, E);
+            } else if (T <= 4) {
+                hipLaunchKernelGGL((k_moe_router_logits_decode_bf16<4>), dim3(rblocks), dim3(256), 0, stream,
+                                   x_in, L.moe_gate_inp_bf16, L.sh_gate_inp, d_router_logits, d_sh_gate_scale, T, H, E);
+            } else {
+                hipLaunchKernelGGL((k_moe_router_logits_decode_bf16<9>), dim3(rblocks), dim3(256), 0, stream,
+                                   x_in, L.moe_gate_inp_bf16, L.sh_gate_inp, d_router_logits, d_sh_gate_scale, T, H, E);
+            }
+            hipLaunchKernelGGL(k_moe_softmax_topk_fast, dim3(T), dim3(256), 0, stream,
+                               d_router_logits, d_topk_idx, d_topk_w, T, E, topk);
+            hipLaunchKernelGGL(k_sj4_in_fwht128, dim3(H / 128, T), dim3(32), 0, stream,
+                               x_in, d_sj4_xh, T, H, H);
+
+            if (sh_inter == moe_inter) {
+                int n_slots = topk + 1;
+                hipLaunchKernelGGL(k_sj4_moe_gate_up_silu_fwht, dim3(moe_inter / 128, n_slots, T), dim3(256), 0, stream,
+                                   L.moe_gate.packed, L.moe_gate.scales, L.moe_up.packed, L.moe_up.scales,
+                                   L.sh_gate.packed, L.sh_gate.scales, L.sh_up.packed, L.sh_up.scales,
+                                   d_sj4_xh, d_topk_idx, d_moe_act_h, T, topk, n_slots, moe_inter, H);
+                hipLaunchKernelGGL(k_sj4_moe_down_split, dim3(H / 128, n_slots, T), dim3(256), 0, stream,
+                                   L.moe_down.packed, L.moe_down.scales, L.sh_down.packed, L.sh_down.scales,
+                                   d_sh_gate_scale, d_moe_act_h, d_topk_idx, d_topk_w, d_splitk_buf,
+                                   T, topk, n_slots, moe_inter, H);
+                if (hc_res_combine) {
+                    hipLaunchKernelGGL(k_sj4_moe_down_reduce_hc_combine, dim3(H / 128, T), dim3(32), 0, stream,
+                                       d_splitk_buf, hc_res_combine, d_hc_inject, T, n_slots, cfg.hc_count, H);
+                } else {
+                    hipLaunchKernelGGL(k_sj4_moe_down_reduce_fwht, dim3(H / 128, T), dim3(32), 0, stream,
+                                       d_splitk_buf, out_bf16, T, n_slots, H);
+                }
+            } else {
+                run_sj4(L.sh_gate, x_in, d_mlp_g, nullptr, T, true);
+                run_sj4(L.sh_up,   x_in, d_mlp_u, nullptr, T, true);
+                hipLaunchKernelGGL(k_sj4_moe_gate_up_silu_fwht, dim3(moe_inter / 128, topk, T), dim3(256), 0, stream,
+                                   L.moe_gate.packed, L.moe_gate.scales, L.moe_up.packed, L.moe_up.scales,
+                                   nullptr, nullptr, nullptr, nullptr,
+                                   d_sj4_xh, d_topk_idx, d_moe_act_h, T, topk, topk, moe_inter, H);
+                hipLaunchKernelGGL(k_sj4_moe_down_split, dim3(H / 128, topk, T), dim3(256), 0, stream,
+                                   L.moe_down.packed, L.moe_down.scales, nullptr, nullptr, nullptr,
+                                   d_moe_act_h, d_topk_idx, d_topk_w, d_splitk_buf, T, topk, topk, moe_inter, H);
+                hipLaunchKernelGGL(k_sj4_moe_down_reduce_fwht, dim3(H / 128, T), dim3(32), 0, stream,
+                                   d_splitk_buf, out_bf16, T, topk, H);
+                int64_t ts = static_cast<int64_t>(T) * sh_inter;
+                hipLaunchKernelGGL(k_silu_mul_bf16, dim3(static_cast<unsigned>((ts + 255) / 256)), dim3(256), 0, stream,
+                                   d_mlp_g, d_mlp_u, d_mlp_g, ts);
+                run_sj4(L.sh_down, d_mlp_g, d_sh_out, nullptr, T, false);
+                hipLaunchKernelGGL(k_add_gated_shared_expert, dim3(T), dim3(256), 0, stream,
+                                   x_in, L.sh_gate_inp, d_sh_out, nullptr, out_bf16, T, H);
+                if (hc_res_combine) {
+                    hipLaunchKernelGGL(k_hc_combine_bf16, dim3(T * cfg.hc_count), dim3(256), 0, stream,
+                                       hc_res_combine, out_bf16, d_hc_inject, T, cfg.hc_count, H);
+                }
+            }
+            return;
         }
-        hipLaunchKernelGGL(k_sj4_in_fwht128, dim3(H / 128, T), dim3(32), 0, stream,
-                           x_in, d_sj4_xh, T, H, H);
-
-        // 2. Shared expert gate & up (reuses d_sj4_xh immediately!)
-        run_sj4(L.sh_gate, x_in, d_mlp_g, nullptr, T, true);
-        run_sj4(L.sh_up,   x_in, d_mlp_u, nullptr, T, true);
-
-        if (T <= MAX_VERIFY) {
-            // Decode / Verify path: 100% GPU, HIP-Graph-capturable, 128 blocks saturate all 40 CUs!
-            hipLaunchKernelGGL(k_sj4_moe_gate_up_silu_fwht, dim3(moe_inter / 128, topk, T), dim3(256), 0, stream,
-                               L.moe_gate.packed, L.moe_gate.scales, L.moe_up.packed, L.moe_up.scales,
-                               d_sj4_xh, d_topk_idx, d_moe_act_h, T, topk, moe_inter, H);
-            hipLaunchKernelGGL(k_sj4_moe_down_split, dim3(H / 128, topk, T), dim3(256), 0, stream,
-                               L.moe_down.packed, L.moe_down.scales, d_moe_act_h,
-                               d_topk_idx, d_topk_w, d_splitk_buf, T, topk, moe_inter, H);
-            hipLaunchKernelGGL(k_sj4_moe_down_reduce_fwht, dim3(H / 128, T), dim3(32), 0, stream,
-                               d_splitk_buf, out_bf16, T, topk, H);
-            int64_t ts = static_cast<int64_t>(T) * sh_inter;
-            hipLaunchKernelGGL(k_silu_mul_bf16, dim3(static_cast<unsigned>((ts + 255) / 256)), dim3(256), 0, stream,
-                               d_mlp_g, d_mlp_u, d_mlp_g, ts);
-            run_sj4(L.sh_down, d_mlp_g, d_sh_out, nullptr, T, false);
-            hipLaunchKernelGGL(k_add_gated_shared_expert, dim3(T), dim3(256), 0, stream,
-                               x_in, L.sh_gate_inp, d_sh_out, nullptr, out_bf16, T, H);
-        } else {
+        {
             // Prefill path (T >= 10): bucket by expert ID -> Wave32 FP16 WMMA across all 40 CUs!
             int total_slots = T * topk;
             HIP_CHECK(hipMemcpyAsync(h_topk_idx, d_topk_idx, total_slots * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
@@ -1570,55 +1669,75 @@ public:
             run_hc_mix(L.hc_attn, d_res_hc, d_norm, T, true);
 
             if (L.is_linear) {
-                if (L.dn_qkv_z.packed) {
-                    run_sj4(L.dn_qkv_z, d_norm, d_q_raw, nullptr, T, false);
-                    int64_t tot_qz = static_cast<int64_t>(T) * (dn_c + dn_v_dim);
-                    hipLaunchKernelGGL(k_dn_split_qkv_z, dim3(static_cast<unsigned>((tot_qz + 255) / 256)), dim3(256), 0, stream,
-                                       d_q_raw, d_dn_qkv_in, d_g, T, dn_c, dn_v_dim);
-                } else {
-                    run_sj4(L.dn_qkv, d_norm, d_dn_qkv_in, nullptr, T, false);
-                    run_sj4(L.dn_z,   d_norm, d_g,         nullptr, T, true);
-                }
-                if (L.dn_beta_alpha) {
-                    if (T >= 10) {
-                        hipLaunchKernelGGL(k_bf16_gemm_tiled, dim3((2 * cfg.dn_v_heads + 7) / 8, (T + 15) / 16), dim3(256), 0, stream,
-                                           d_norm, L.dn_beta_alpha, d_dn_ba, nullptr, T, 2 * cfg.dn_v_heads, H, 1.0f);
-                    } else {
-                        hipLaunchKernelGGL(k_tiny_bf16_matvec, dim3(2 * cfg.dn_v_heads, T), dim3(128), 0, stream,
-                                           d_norm, L.dn_beta_alpha, d_dn_ba, T, 2 * cfg.dn_v_heads, H);
-                    }
-                    int64_t tot_ba = static_cast<int64_t>(T) * 2 * cfg.dn_v_heads;
-                    hipLaunchKernelGGL(k_dn_split_ba, dim3(static_cast<unsigned>((tot_ba + 255) / 256)), dim3(256), 0, stream,
-                                       d_dn_ba, d_dn_b, d_dn_a, T, cfg.dn_v_heads);
-                } else {
-                    hipLaunchKernelGGL(k_tiny_bf16_matvec, dim3(cfg.dn_v_heads, T), dim3(128), 0, stream,
-                                       d_norm, L.dn_in_a, d_dn_a, T, cfg.dn_v_heads, H);
-                    hipLaunchKernelGGL(k_tiny_bf16_matvec, dim3(cfg.dn_v_heads, T), dim3(128), 0, stream,
-                                       d_norm, L.dn_in_b, d_dn_b, T, cfg.dn_v_heads, H);
-                }
-                if (save_verify_inputs) {
-                    HIP_CHECK(hipMemcpyAsync(d_dn_qkv_save + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * dn_c,
-                                             d_dn_qkv_in, static_cast<size_t>(T) * dn_c * sizeof(uint16_t),
-                                             hipMemcpyDeviceToDevice, stream));
-                    HIP_CHECK(hipMemcpyAsync(d_dn_a_save + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * cfg.dn_v_heads,
-                                             d_dn_a, static_cast<size_t>(T) * cfg.dn_v_heads * sizeof(uint16_t),
-                                             hipMemcpyDeviceToDevice, stream));
-                    HIP_CHECK(hipMemcpyAsync(d_dn_b_save + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * cfg.dn_v_heads,
-                                             d_dn_b, static_cast<size_t>(T) * cfg.dn_v_heads * sizeof(uint16_t),
-                                             hipMemcpyDeviceToDevice, stream));
-                }
                 uint16_t* cs = d_dn_conv + static_cast<size_t>(L.lin_idx) * 3 * dn_c;
                 float*    ds = d_dn_state + static_cast<size_t>(L.lin_idx) * cfg.dn_v_heads * cfg.dn_head_dim * cfg.dn_head_dim;
-                hipLaunchKernelGGL(k_dn_conv1d_silu_generic, dim3((dn_c + 255) / 256), dim3(256), 0, stream,
-                                   d_dn_qkv_in, L.dn_conv_w, cs, d_dn_qkv, T, dn_c);
-                hipLaunchKernelGGL(k_dn_recurrent_fast, dim3(cfg.dn_v_heads, 8), dim3(128), 0, stream,
-                                   d_dn_qkv, d_dn_a, d_dn_b, L.dn_A_log, L.dn_dt_bias,
-                                   ds, d_dn_o_f32, T, cfg.dn_k_heads, cfg.dn_v_heads,
-                                   cfg.rms_norm_eps, cfg.dn_a_precomputed ? 1 : 0);
-                hipLaunchKernelGGL(k_dn_norm_gate, dim3(cfg.dn_v_heads, T), dim3(128), 0, stream,
-                                   d_dn_o_f32, d_g, L.dn_norm_w, d_attn_out,
-                                   cfg.dn_v_heads, cfg.rms_norm_eps, cfg.dn_gate_sigmoid ? 1 : 0);
-                run_sj4(L.dn_out, d_attn_out, d_proj_out, nullptr, T, false);
+                if (L.dn_qkv_z.packed && L.dn_beta_alpha && T <= MAX_VERIFY) {
+                    // Ultra-fast fused decode/verify DeltaNet path (eliminates k_dn_split_qkv_z, k_dn_split_ba, 3x D2D memcpy, AND k_sj4_in_fwht128!)
+                    run_sj4(L.dn_qkv_z, d_norm, d_q_raw, nullptr, T, false);
+                    uint16_t* qkv_sv = save_verify_inputs ? (d_dn_qkv_save + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * dn_c) : nullptr;
+                    uint16_t* a_sv   = save_verify_inputs ? (d_dn_a_save   + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * cfg.dn_v_heads) : nullptr;
+                    uint16_t* b_sv   = save_verify_inputs ? (d_dn_b_save   + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * cfg.dn_v_heads) : nullptr;
+                    hipLaunchKernelGGL(k_dn_ba_matvec_split, dim3(2 * cfg.dn_v_heads, T), dim3(128), 0, stream,
+                                       d_norm, L.dn_beta_alpha, d_dn_b, d_dn_a, b_sv, a_sv, T, cfg.dn_v_heads, H);
+                    hipLaunchKernelGGL(k_dn_conv1d_silu_strided, dim3((dn_c + 255) / 256), dim3(256), 0, stream,
+                                       d_q_raw, L.dn_conv_w, cs, d_dn_qkv, qkv_sv, T, dn_c, dn_c + dn_v_dim);
+                    hipLaunchKernelGGL(k_dn_recurrent_fast, dim3(cfg.dn_v_heads, 8), dim3(128), 0, stream,
+                                       d_dn_qkv, d_dn_a, d_dn_b, L.dn_A_log, L.dn_dt_bias,
+                                       ds, d_dn_o_f32, T, cfg.dn_k_heads, cfg.dn_v_heads,
+                                       cfg.rms_norm_eps, cfg.dn_a_precomputed ? 1 : 0);
+                    hipLaunchKernelGGL(k_dn_norm_gate_fwht128, dim3(cfg.dn_v_heads, T), dim3(32), 0, stream,
+                                       d_dn_o_f32, d_q_raw, L.dn_norm_w, d_sj4_xh,
+                                       cfg.dn_v_heads, dn_c + dn_v_dim, dn_c, cfg.rms_norm_eps, cfg.dn_gate_sigmoid ? 1 : 0);
+                    run_sj4(L.dn_out, d_attn_out, d_proj_out, nullptr, T, true);
+                } else {
+                    if (L.dn_qkv_z.packed) {
+                        run_sj4(L.dn_qkv_z, d_norm, d_q_raw, nullptr, T, false);
+                        int64_t tot_qz = static_cast<int64_t>(T) * (dn_c + dn_v_dim);
+                        hipLaunchKernelGGL(k_dn_split_qkv_z, dim3(static_cast<unsigned>((tot_qz + 255) / 256)), dim3(256), 0, stream,
+                                           d_q_raw, d_dn_qkv_in, d_g, T, dn_c, dn_v_dim);
+                    } else {
+                        run_sj4(L.dn_qkv, d_norm, d_dn_qkv_in, nullptr, T, false);
+                        run_sj4(L.dn_z,   d_norm, d_g,         nullptr, T, true);
+                    }
+                    if (L.dn_beta_alpha) {
+                        if (T >= 10) {
+                            hipLaunchKernelGGL(k_bf16_gemm_tiled, dim3((2 * cfg.dn_v_heads + 7) / 8, (T + 15) / 16), dim3(256), 0, stream,
+                                               d_norm, L.dn_beta_alpha, d_dn_ba, nullptr, T, 2 * cfg.dn_v_heads, H, 1.0f);
+                        } else {
+                            hipLaunchKernelGGL(k_tiny_bf16_matvec, dim3(2 * cfg.dn_v_heads, T), dim3(128), 0, stream,
+                                               d_norm, L.dn_beta_alpha, d_dn_ba, T, 2 * cfg.dn_v_heads, H);
+                        }
+                        int64_t tot_ba = static_cast<int64_t>(T) * 2 * cfg.dn_v_heads;
+                        hipLaunchKernelGGL(k_dn_split_ba, dim3(static_cast<unsigned>((tot_ba + 255) / 256)), dim3(256), 0, stream,
+                                           d_dn_ba, d_dn_b, d_dn_a, T, cfg.dn_v_heads);
+                    } else {
+                        hipLaunchKernelGGL(k_tiny_bf16_matvec, dim3(cfg.dn_v_heads, T), dim3(128), 0, stream,
+                                           d_norm, L.dn_in_a, d_dn_a, T, cfg.dn_v_heads, H);
+                        hipLaunchKernelGGL(k_tiny_bf16_matvec, dim3(cfg.dn_v_heads, T), dim3(128), 0, stream,
+                                           d_norm, L.dn_in_b, d_dn_b, T, cfg.dn_v_heads, H);
+                    }
+                    if (save_verify_inputs) {
+                        HIP_CHECK(hipMemcpyAsync(d_dn_qkv_save + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * dn_c,
+                                                 d_dn_qkv_in, static_cast<size_t>(T) * dn_c * sizeof(uint16_t),
+                                                 hipMemcpyDeviceToDevice, stream));
+                        HIP_CHECK(hipMemcpyAsync(d_dn_a_save + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * cfg.dn_v_heads,
+                                                 d_dn_a, static_cast<size_t>(T) * cfg.dn_v_heads * sizeof(uint16_t),
+                                                 hipMemcpyDeviceToDevice, stream));
+                        HIP_CHECK(hipMemcpyAsync(d_dn_b_save + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * cfg.dn_v_heads,
+                                                 d_dn_b, static_cast<size_t>(T) * cfg.dn_v_heads * sizeof(uint16_t),
+                                                 hipMemcpyDeviceToDevice, stream));
+                    }
+                    hipLaunchKernelGGL(k_dn_conv1d_silu_generic, dim3((dn_c + 255) / 256), dim3(256), 0, stream,
+                                       d_dn_qkv_in, L.dn_conv_w, cs, d_dn_qkv, T, dn_c);
+                    hipLaunchKernelGGL(k_dn_recurrent_fast, dim3(cfg.dn_v_heads, 8), dim3(128), 0, stream,
+                                       d_dn_qkv, d_dn_a, d_dn_b, L.dn_A_log, L.dn_dt_bias,
+                                       ds, d_dn_o_f32, T, cfg.dn_k_heads, cfg.dn_v_heads,
+                                       cfg.rms_norm_eps, cfg.dn_a_precomputed ? 1 : 0);
+                    hipLaunchKernelGGL(k_dn_norm_gate, dim3(cfg.dn_v_heads, T), dim3(128), 0, stream,
+                                       d_dn_o_f32, d_g, L.dn_norm_w, d_attn_out,
+                                       cfg.dn_v_heads, cfg.rms_norm_eps, cfg.dn_gate_sigmoid ? 1 : 0);
+                    run_sj4(L.dn_out, d_attn_out, d_proj_out, nullptr, T, false);
+                }
             } else {
                 uint16_t* kc = d_k_cache + static_cast<size_t>(L.full_idx) * max_ctx * cfg.n_kv_heads * cfg.head_dim;
                 uint16_t* vc = d_v_cache + static_cast<size_t>(L.full_idx) * max_ctx * cfg.n_kv_heads * cfg.head_dim;
@@ -1628,11 +1747,15 @@ public:
             hipLaunchKernelGGL(k_hc_combine_bf16, dim3(T * HC), dim3(256), 0, stream,
                                d_res_hc, d_proj_out, d_hc_inject, T, HC, H);
 
-            // MoE HC Mix -> MoE + Shared Expert -> HC Combine
+            // MoE HC Mix -> MoE + Shared Expert -> Fused HC Combine!
             run_hc_mix(L.hc_ffn, d_res_hc, d_norm, T, true);
-            run_qwen4_moe(L, d_norm, d_proj_out, T);
-            hipLaunchKernelGGL(k_hc_combine_bf16, dim3(T * HC), dim3(256), 0, stream,
-                               d_res_hc, d_proj_out, d_hc_inject, T, HC, H);
+            if (T <= MAX_VERIFY) {
+                run_qwen4_moe(L, d_norm, d_proj_out, T, d_res_hc);
+            } else {
+                run_qwen4_moe(L, d_norm, d_proj_out, T, nullptr);
+                hipLaunchKernelGGL(k_hc_combine_bf16, dim3(T * HC), dim3(256), 0, stream,
+                                   d_res_hc, d_proj_out, d_hc_inject, T, HC, H);
+            }
         }
 
         // Output HC Mixer -> lm_head -> argmax
@@ -1645,10 +1768,8 @@ public:
     }
 
     // ---- Built-in MTP (blk.40) Forward Pass ----
-    // Runs T tokens of (tok_ids[0..T-1], h_trunk[0..T-1]) at MTP KV position pos_offset!
-    void run_mtp_block(const int32_t* d_tok_ptr, const uint16_t* d_h_in, int T, int pos_offset,
-                       bool compute_logits, int v_limit) {
-        if (!mtp.present || T <= 0) return;
+    void emit_mtp_body(const int32_t* d_tok_ptr, const uint16_t* d_h_in, int T, int pos_offset,
+                       const int32_t* pos_ptr, bool compute_logits, int v_limit, bool use_qsa, bool extract_topk64) {
         int H = cfg.hidden_size;
         int HC = cfg.hc_count;
         int hc_dim = HC * H;
@@ -1661,24 +1782,60 @@ public:
                            d_mtp_eh_in, mtp.eh_proj, d_mtp_res_hc, nullptr, te, H, 2 * H, 1.0f);
 
         run_hc_mix(mtp.block.hc_attn, d_mtp_res_hc, d_norm, T, true);
-        bool use_qsa = (cfg.indexer_top_k > 0 && (pos_offset + T) > cfg.indexer_top_k);
         run_qwen4_full_attn(mtp.block, d_norm, d_proj_out, d_mtp_k_cache, d_mtp_v_cache,
-                            mtp.block.full_idx, T, pos_offset, nullptr, use_qsa);
+                            mtp.block.full_idx, T, pos_offset, pos_ptr, use_qsa);
         hipLaunchKernelGGL(k_hc_combine_bf16, dim3(T * HC), dim3(256), 0, stream,
                            d_mtp_res_hc, d_proj_out, d_hc_inject, T, HC, H);
 
         run_hc_mix(mtp.block.hc_ffn, d_mtp_res_hc, d_norm, T, true);
-        run_qwen4_moe(mtp.block, d_norm, d_proj_out, T);
-        hipLaunchKernelGGL(k_hc_combine_bf16, dim3(T * HC), dim3(256), 0, stream,
-                           d_mtp_res_hc, d_proj_out, d_hc_inject, T, HC, H);
+        if (T <= MAX_VERIFY) {
+            run_qwen4_moe(mtp.block, d_norm, d_proj_out, T, d_mtp_res_hc);
+        } else {
+            run_qwen4_moe(mtp.block, d_norm, d_proj_out, T, nullptr);
+            hipLaunchKernelGGL(k_hc_combine_bf16, dim3(T * HC), dim3(256), 0, stream,
+                               d_mtp_res_hc, d_proj_out, d_hc_inject, T, HC, H);
+        }
 
         if (compute_logits) {
             run_hc_mix(mtp.hc_head, d_mtp_res_hc + static_cast<int64_t>(T - 1) * hc_dim, d_norm, 1, false);
             int vl = (v_limit > 0 && v_limit < cfg.vocab_size) ? v_limit : cfg.vocab_size;
             run_sj4_limit(lm_head, d_norm, nullptr, d_logits, 1, vl, false);
-            hipLaunchKernelGGL(k_argmax_top2_margin, dim3(1), dim3(1024), 0, stream,
-                               d_logits, vl, d_argmax, d_mtp_margin);
+            if (extract_topk64) {
+                hipLaunchKernelGGL(k_extract_topk64, dim3(1), dim3(1024), 0, stream,
+                                   d_logits, cfg.vocab_size, vl, d_topk64_ids, d_topk64_vals);
+            } else {
+                hipLaunchKernelGGL(k_argmax_top2_margin, dim3(1), dim3(1024), 0, stream,
+                                   d_logits, vl, d_argmax, d_mtp_margin);
+            }
         }
+    }
+
+    // Runs T tokens of (tok_ids[0..T-1], h_trunk[0..T-1]) at MTP KV position pos_offset!
+    void run_mtp_block(const int32_t* d_tok_ptr, const uint16_t* d_h_in, int T, int pos_offset,
+                       bool compute_logits, int v_limit, bool extract_topk64 = false) {
+        if (!mtp.present || T <= 0) return;
+        bool use_qsa = (cfg.indexer_top_k > 0 && (pos_offset + T) > cfg.indexer_top_k);
+        int vl = (v_limit > 0 && v_limit < cfg.vocab_size) ? v_limit : cfg.vocab_size;
+        int tk_mode = extract_topk64 ? 1 : 0;
+
+        // HIP-graphed fast path for T=1 MTP drafting from d_mtp_h_cur!
+        if (use_graphs && T == 1 && compute_logits && !use_qsa && d_tok_ptr == d_tokens && d_h_in == d_mtp_h_cur) {
+            HIP_CHECK(hipMemcpyAsync(d_mtp_pos_var, &pos_offset, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+            if (!mtp_graph_exec || mtp_graph_vlimit != vl || mtp_graph_topk != tk_mode) {
+                if (mtp_graph_exec) { (void)hipGraphExecDestroy(mtp_graph_exec); mtp_graph_exec = nullptr; }
+                hipGraph_t g = nullptr;
+                HIP_CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+                emit_mtp_body(d_tokens, d_mtp_h_cur, 1, 0, d_mtp_pos_var, true, vl, false, extract_topk64);
+                HIP_CHECK(hipStreamEndCapture(stream, &g));
+                HIP_CHECK(hipGraphInstantiate(&mtp_graph_exec, g, nullptr, nullptr, 0));
+                HIP_CHECK(hipGraphDestroy(g));
+                mtp_graph_vlimit = vl;
+                mtp_graph_topk = tk_mode;
+            }
+            HIP_CHECK(hipGraphLaunch(mtp_graph_exec, stream));
+            return;
+        }
+        emit_mtp_body(d_tok_ptr, d_h_in, T, pos_offset, nullptr, compute_logits, vl, use_qsa, extract_topk64);
     }
 
     // ---- Standard (Non-Qwen4) Forward Body ----
@@ -1924,6 +2081,132 @@ public:
             if (n_draft >= min_k && min_margin > 0.0f && margin < min_margin) break;
         }
         return n_draft;
+    }
+
+    // Single MTP draft step returning exact top-64 (id, logit) pairs for lossless speculative sampling!
+    int mtp_draft_step_topk(int32_t cur_tok, int step, int v_draft, int32_t* out_ids64, float* out_vals64) {
+        if (!is_qwen4 || !mtp.present || !has_mtp_h) return 0;
+        int hc_dim = cfg.hc_count * cfg.hidden_size;
+        if (step == 0) {
+            HIP_CHECK(hipMemcpyAsync(d_mtp_h_cur, d_mtp_h_trunk, static_cast<size_t>(hc_dim) * sizeof(uint16_t),
+                                     hipMemcpyDeviceToDevice, stream));
+        }
+        int vl = (v_draft > 0 && v_draft < cfg.vocab_size) ? v_draft : cfg.vocab_size;
+        HIP_CHECK(hipMemcpyAsync(d_tokens, &cur_tok, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        run_mtp_block(d_tokens, d_mtp_h_cur, 1, mtp_pos + step, true, vl, true);
+        HIP_CHECK(hipMemcpyAsync(d_mtp_h_cur, d_mtp_res_hc, static_cast<size_t>(hc_dim) * sizeof(uint16_t),
+                                 hipMemcpyDeviceToDevice, stream));
+        HIP_CHECK(hipMemcpyAsync(h_topk64_ids,  d_topk64_ids,  64 * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+        HIP_CHECK(hipMemcpyAsync(h_topk64_vals, d_topk64_vals, 64 * sizeof(float),   hipMemcpyDeviceToHost, stream));
+        HIP_CHECK(hipStreamSynchronize(stream));
+        if (step == 0) {
+            mtp_drafted_pos = mtp_pos;
+            mtp_drafted_tok = cur_tok;
+        }
+        std::memcpy(out_ids64,  h_topk64_ids,  64 * sizeof(int32_t));
+        std::memcpy(out_vals64, h_topk64_vals, 64 * sizeof(float));
+        return 64;
+    }
+
+    // Batched HIP-graphed target evaluation returning exact top-64 (id, logit) per row for speculative sampling!
+    // Must be followed by verify_commit(ids, T, n_keep, last_tok).
+    int verify_topk(const int32_t* ids, int T, int32_t* out_ids64, float* out_vals64) {
+        if (T <= 0 || T > MAX_VERIFY) return 0;
+        if (is_qwen4) {
+            int hc_dim = cfg.hc_count * cfg.hidden_size;
+            int dn_c = 2 * cfg.dn_k_heads * cfg.dn_head_dim + cfg.dn_v_heads * cfg.dn_head_dim;
+            size_t s_bytes = static_cast<size_t>(num_lin_layers) * cfg.dn_v_heads * cfg.dn_head_dim * cfg.dn_head_dim * sizeof(float);
+            size_t c_bytes = static_cast<size_t>(num_lin_layers) * 3 * dn_c * sizeof(uint16_t);
+            size_t p_bytes = static_cast<size_t>(9) * hc_dim * sizeof(float);
+            upload_ple_for_tokens(ids, T);
+            if (T > 1) {
+                HIP_CHECK(hipMemcpyAsync(d_dn_state_bak, d_dn_state, s_bytes, hipMemcpyDeviceToDevice, stream));
+                HIP_CHECK(hipMemcpyAsync(d_dn_conv_bak,  d_dn_conv,  c_bytes, hipMemcpyDeviceToDevice, stream));
+                if (d_ple_conv_state) {
+                    HIP_CHECK(hipMemcpyAsync(d_ple_conv_bak, d_ple_conv_state, p_bytes, hipMemcpyDeviceToDevice, stream));
+                }
+            }
+            run_graphed_step(ids, T, T > 1);
+        } else {
+            run_graphed_step(ids, T, false);
+        }
+        hipLaunchKernelGGL(k_extract_topk64, dim3(T), dim3(1024), 0, stream,
+                           d_logits, cfg.vocab_size, cfg.vocab_size, d_topk64_ids, d_topk64_vals);
+        HIP_CHECK(hipMemcpyAsync(h_topk64_ids,  d_topk64_ids,  static_cast<size_t>(T) * 64 * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+        HIP_CHECK(hipMemcpyAsync(h_topk64_vals, d_topk64_vals, static_cast<size_t>(T) * 64 * sizeof(float),   hipMemcpyDeviceToHost, stream));
+        HIP_CHECK(hipStreamSynchronize(stream));
+        std::memcpy(out_ids64,  h_topk64_ids,  static_cast<size_t>(T) * 64 * sizeof(int32_t));
+        std::memcpy(out_vals64, h_topk64_vals, static_cast<size_t>(T) * 64 * sizeof(float));
+        return T;
+    }
+
+    // Commit n_keep tokens after verify_topk (with instant <0.3ms DeltaNet/PLE rollback + MTP KV sync!)
+    void verify_commit(const int32_t* ids, int T, int n_keep, int32_t last_tok) {
+        if (T <= 0 || n_keep <= 0) return;
+        int base_pos = cur_pos;
+        if (!is_qwen4) {
+            cur_pos = base_pos + n_keep;
+            last_argmax_id = last_tok;
+            return;
+        }
+        int hc_dim = cfg.hc_count * cfg.hidden_size;
+        int dn_c = 2 * cfg.dn_k_heads * cfg.dn_head_dim + cfg.dn_v_heads * cfg.dn_head_dim;
+        size_t s_bytes = static_cast<size_t>(num_lin_layers) * cfg.dn_v_heads * cfg.dn_head_dim * cfg.dn_head_dim * sizeof(float);
+        size_t c_bytes = static_cast<size_t>(num_lin_layers) * 3 * dn_c * sizeof(uint16_t);
+        size_t p_bytes = static_cast<size_t>(9) * hc_dim * sizeof(float);
+
+        if (n_keep < T) {
+            HIP_CHECK(hipMemcpyAsync(d_dn_state, d_dn_state_bak, s_bytes, hipMemcpyDeviceToDevice, stream));
+            HIP_CHECK(hipMemcpyAsync(d_dn_conv,  d_dn_conv_bak,  c_bytes, hipMemcpyDeviceToDevice, stream));
+            if (d_ple_conv_state) {
+                HIP_CHECK(hipMemcpyAsync(d_ple_conv_state, d_ple_conv_bak, p_bytes, hipMemcpyDeviceToDevice, stream));
+                const auto& Lp = layers[cfg.ple_layer];
+                hipLaunchKernelGGL(k_ple_dilated_conv1d_add, dim3(hc_dim / 256), dim3(256), 0, stream,
+                                   d_ple_nc_save, nullptr, Lp.ple_conv_w, d_ple_conv_state, nullptr, n_keep, hc_dim);
+            }
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                const auto& L = layers[l];
+                if (!L.is_linear) continue;
+                uint16_t* qkv_in = d_dn_qkv_save + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * dn_c;
+                uint16_t* a_in   = d_dn_a_save   + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * cfg.dn_v_heads;
+                uint16_t* b_in   = d_dn_b_save   + static_cast<size_t>(L.lin_idx) * MAX_VERIFY * cfg.dn_v_heads;
+                uint16_t* cs = d_dn_conv + static_cast<size_t>(L.lin_idx) * 3 * dn_c;
+                float*    ds = d_dn_state + static_cast<size_t>(L.lin_idx) * cfg.dn_v_heads * cfg.dn_head_dim * cfg.dn_head_dim;
+                hipLaunchKernelGGL(k_dn_conv1d_silu_generic, dim3((dn_c + 255) / 256), dim3(256), 0, stream,
+                                   qkv_in, L.dn_conv_w, cs, d_dn_qkv, n_keep, dn_c);
+                hipLaunchKernelGGL(k_dn_recurrent_fast, dim3(cfg.dn_v_heads, 8), dim3(128), 0, stream,
+                                   d_dn_qkv, a_in, b_in, L.dn_A_log, L.dn_dt_bias,
+                                   ds, nullptr, n_keep, cfg.dn_k_heads, cfg.dn_v_heads,
+                                   cfg.rms_norm_eps, cfg.dn_a_precomputed ? 1 : 0);
+            }
+        }
+
+        if (mtp.present) {
+            if (has_mtp_h && mtp_pos == base_pos) {
+                if (mtp_drafted_pos == mtp_pos && mtp_drafted_tok == ids[0]) {
+                    mtp_pos = base_pos + 1;
+                } else {
+                    HIP_CHECK(hipMemcpyAsync(d_tokens, ids, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+                    run_mtp_block(d_tokens, d_mtp_h_trunk, 1, mtp_pos, false, 0);
+                    mtp_pos = base_pos + 1;
+                }
+            }
+            mtp_drafted_pos = -1;
+            mtp_drafted_tok = -1;
+            if (n_keep > 1) {
+                HIP_CHECK(hipMemcpyAsync(d_tokens, ids + 1, (n_keep - 1) * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+                run_mtp_block(d_tokens, d_res_hc, n_keep - 1, base_pos + 1, false, 0);
+                mtp_pos = base_pos + n_keep;
+            }
+            HIP_CHECK(hipMemcpyAsync(d_mtp_h_trunk, d_res_hc + static_cast<int64_t>(n_keep - 1) * hc_dim,
+                                     static_cast<size_t>(hc_dim) * sizeof(uint16_t),
+                                     hipMemcpyDeviceToDevice, stream));
+            has_mtp_h = true;
+        }
+
+        advance_prev_tok(ids, n_keep);
+        cur_pos = base_pos + n_keep;
+        last_argmax_id = last_tok;
     }
 
     int verify_greedy(const int32_t* ids, int T, int32_t* out_next) {
@@ -2253,6 +2536,32 @@ int sj_engine_verify_greedy(void* h, const int32_t* ids, int T, int32_t* out_nex
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[strixjet] verify_greedy failed: %s\n", e.what());
         return 0;
+    }
+}
+
+int sj_engine_mtp_draft_step_topk(void* h, int32_t cur_tok, int step, int v_draft, int32_t* out_ids64, float* out_vals64) {
+    try {
+        return static_cast<strixjet::StrixJetEngine*>(h)->mtp_draft_step_topk(cur_tok, step, v_draft, out_ids64, out_vals64);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[strixjet] mtp_draft_step_topk failed: %s\n", e.what());
+        return 0;
+    }
+}
+
+int sj_engine_verify_topk(void* h, const int32_t* ids, int T, int32_t* out_ids64, float* out_vals64) {
+    try {
+        return static_cast<strixjet::StrixJetEngine*>(h)->verify_topk(ids, T, out_ids64, out_vals64);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[strixjet] verify_topk failed: %s\n", e.what());
+        return 0;
+    }
+}
+
+void sj_engine_verify_commit(void* h, const int32_t* ids, int T, int n_keep, int32_t last_tok) {
+    try {
+        static_cast<strixjet::StrixJetEngine*>(h)->verify_commit(ids, T, n_keep, last_tok);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[strixjet] verify_commit failed: %s\n", e.what());
     }
 }
 

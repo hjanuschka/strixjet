@@ -403,7 +403,7 @@
       <div class="specs">
         <div class="spec">
           <div class="spec-k">Qwen4-35B-A3B</div>
-          <div class="spec-v">78–88 t/s</div>
+          <div class="spec-v">112–116 t/s</div>
           <div class="spec-s">Code decode · 512K ctx · MTP</div>
         </div>
         <div class="spec">
@@ -443,7 +443,7 @@
         </div>
         <div class="cell">
           <div class="cell-title">Built-in Speculative Decoding</div>
-          <p>Supports native Multi-Token Prediction (MTP) heads with instant (&lt;0.3 ms) recurrent DeltaNet and PLE rollback on rejection, plus prompt-lookup drafting (PLD) for any model without an MTP head.</p>
+          <p>Supports native Multi-Token Prediction (MTP) heads for both greedy and stochastic sampling (exact lossless rejection sampling with <code>temp</code>/<code>top_p</code>/<code>top_k</code>), instant (&lt;0.3 ms) recurrent DeltaNet/PLE rollback, and prompt-lookup drafting (PLD).</p>
         </div>
         <div class="cell">
           <div class="cell-title">Rust OpenAI-Compatible Server</div>
@@ -583,19 +583,24 @@
           </thead>
           <tbody>
             <tr>
-              <td>Code generation (<code>python_btree</code>, 512 tok, cold)</td>
-              <td class="num">77.8 tok/s (6.58 s)</td>
-              <td>Built-in <code>blk.40</code> MTP, full 248K draft vocab</td>
+              <td>Code generation (<code>python_btree</code>, 512 tok, greedy)</td>
+              <td class="num">116.1 tok/s (4.52 s)</td>
+              <td>Built-in <code>blk.40</code> MTP, HIP Graphs, byte-identical (<code>cold == cached</code>)</td>
             </tr>
             <tr>
-              <td>Code generation (<code>python_btree</code>, 512 tok, cached)</td>
-              <td class="num">82.0 – 88.0 tok/s</td>
-              <td>Byte-identical output (<code>cold == cached</code>)</td>
+              <td>Code generation (<code>python_btree</code>, 512 tok, <code>temp=1.0</code>)</td>
+              <td class="num">112.5 tok/s (4.55 s)</td>
+              <td>Exact lossless speculative rejection sampling (<code>seed</code> deterministic)</td>
             </tr>
             <tr>
-              <td>Technical prose (384 tok)</td>
-              <td class="num">56.2 tok/s (6.83 s)</td>
-              <td>RAM-resident PLE table + HIP Graphs</td>
+              <td>Creative long-form poetry (768 tok, <code>temp=1.0</code>)</td>
+              <td class="num">75 – 83 tok/s</td>
+              <td>Default <code>top_p=0.95</code>, <code>top_k=20</code> with lossless speculative sampling</td>
+            </tr>
+            <tr>
+              <td>Plain single-token decode (<code>T=1</code>, no speculation)</td>
+              <td class="num">72.0 tok/s (13.9 ms)</td>
+              <td>Fused HC + BF16 parallel router + fused MoE shared expert + DeltaNet</td>
             </tr>
             <tr>
               <td>3,006-token prompt (cold vs. warm cache)</td>
